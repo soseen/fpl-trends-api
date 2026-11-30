@@ -6,6 +6,18 @@ the same release window: the former seven manager routes are replaced by
 
 ## Production acceptance record
 
+- Progressive My Trends deployed 30 November 2026 with API `433c700`, SPA
+  `2748eeb` and migration `20261130110000_personal_analytics`. A cold GW8–12
+  request showed personal points and rank history through GW12 on the first
+  poll, after 2.2 seconds. Changing to GW6–12 returned HTTP 200 in 42 ms. The
+  historical GW3–7 request returned all seven sections. These timings came
+  from a smoke test over HTTPS through production nginx.
+- Chrome at 390 px rendered the slider, a gray Accuracy meter for GW8–12,
+  and a green meter and comparisons for GW3–7. The test recorded zero
+  runtime exceptions and zero horizontal overflow. Liveness returned HTTP
+  200. Readiness remained HTTP 503 with 11 of 12 publications. Disk headroom
+  was 3.90 GiB, below the 4 GiB cutoff for collection and benchmark builds.
+
 - Top 10k follow-up deployed 28 October 2026 with calculation version 2 and
   migration `20261028150000_benchmark_followup_input`. All GW1–8 publications
   were rebuilt; readiness returned HTTP 200. A fixed sample of 300 GW3 Top 10k
@@ -91,7 +103,7 @@ the same release window: the former seven manager routes are replaced by
   fixtures, cleared the bulk guard, advanced the refresh revision and restored
   HTTP 200 readiness. A competing admin refresh returns 202 without invalidating
   the previously served bulk cache.
-- Latest release validation passed 84 tests with no skips, backend lint and
+- Initial cutover validation passed 84 tests with no skips, backend lint and
   contract drift checks, both type checks and production builds. Source-buffer
   copies are released before calculation to reduce late-season worker memory.
   The full 38-GW SQL path still needs capacity testing beyond the synthetic
