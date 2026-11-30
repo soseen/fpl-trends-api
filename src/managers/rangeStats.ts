@@ -8,7 +8,11 @@ import {
 } from "./rankMovement.js";
 
 export type Stratum = 1 | 2 | 3;
-export type ManagerSampleStatus = "final" | "refreshing" | "stale";
+export type ManagerSampleStatus =
+  | "final"
+  | "refreshing"
+  | "stale"
+  | "unavailable";
 
 export const STRATUM_A_MAX = 10_000;
 export const STRATUM_B_MAX = 100_000;

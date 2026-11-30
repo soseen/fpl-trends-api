@@ -49,6 +49,7 @@ const readEnvBool = (key: string, fallback: boolean): boolean => {
 };
 
 const STRATUM_C_TARGET_MANAGERS = 20_000;
+const LIVE_SAMPLE_PAGES = [10, 10, 20] as const;
 
 // Per-run safety cap. Cron fires every 15 min; at ~25 req/s sustained this
 // is ~13 min of work per run, leaving slack for governor backoffs and
@@ -219,7 +220,8 @@ const writeIntCursor = async (key: string, value: number): Promise<void> => {
 const clearCurrentGwSampleRows = async (gw: number): Promise<void> => {
   // Preserve facts and the last immutable publication while recollecting.
   // Only provenance is reset; the new sample explicitly opts back in.
-  await prisma.$executeRaw`UPDATE manager_picks SET sampled_at_gw=NULL,sample_stratum=NULL WHERE gw=${gw}`;
+  await prisma.$executeRaw`UPDATE manager_picks SET sampled_at_gw=NULL,sample_stratum=NULL,sample_page=NULL
+    WHERE gw=${gw} AND sampled_at_gw IS NOT NULL`;
 };
 
 type SampleGameweek = {
@@ -232,14 +234,14 @@ const getCurrentSampleGameweek = async (): Promise<SampleGameweek> => {
     where: {
       OR: [{ is_current: true }, { finished: true }],
     },
-    select: { id: true, finished: true, is_current: true },
+    select: { id: true, finished: true, data_checked: true },
     orderBy: { id: "desc" },
     take: 1,
   });
   const event = rows[0];
   return {
     gw: event?.id ?? 0,
-    isLive: Boolean(event?.is_current && !event.finished),
+    isLive: Boolean(event && !(event.finished && event.data_checked)),
   };
 };
 
@@ -484,6 +486,7 @@ const processEntry = async (
   // the newly finished GW could have appended transfer rows.
   const shouldIngestTransfers =
     INGEST_SAMPLE_TRANSFERS &&
+    !isLiveCurrentGw &&
     (!existing?.has_transfer_history ||
       (currentEvent?.event_transfers ?? 0) > 0 ||
       currentChip === "wildcard" ||
@@ -600,50 +603,19 @@ const ingestTransfersForEntry = async (
     throw new Error("Sample transfer history fetch failed", { cause: error });
   }
 
-  // Single multi-row insert with ON CONFLICT … DO NOTHING — append-only
-  // semantics, matches the unique-by-construction (entry_id, gw, in, out)
   const sourceSeason = await prisma.app_metadata.findUnique({
     where: { key: "current_season" },
   });
-  if (sourceSeason)
-    await prisma.$executeRaw`INSERT INTO analytics_manager_sources(season,entry_id,kind,payload) VALUES (${sourceSeason.value},${entryId},'transfers',${JSON.stringify(transfers)}::jsonb) ON CONFLICT(season,entry_id,kind) DO UPDATE SET payload=excluded.payload,fetched_at=now()`;
-
-  // PK from manager_transfers.
-  if (transfers.length > 0) {
-    const values: unknown[] = [];
-    const tuples = transfers.map((t, i) => {
-      const base = i * 6;
-      values.push(
-        entryId,
-        t.event,
-        t.element_in,
-        t.element_out,
-        t.element_in_cost,
-        t.element_out_cost,
-      );
-      return `($${base + 1}, $${base + 2}, $${base + 3}, $${base + 4}, $${base + 5}, $${base + 6})`;
-    });
-    await prisma.$executeRawUnsafe(
-      `
-      INSERT INTO manager_transfers
-        (entry_id, gw, in_element, out_element, in_cost, out_cost)
-      VALUES ${tuples.join(", ")}
-      ON CONFLICT (entry_id, gw, in_element, out_element) DO NOTHING
-      `,
-      ...values,
-    );
-  }
-
-  // Mark even when transfers.length === 0 — a manager who has never made
-  // a transfer is fully ingested by virtue of confirming the empty list.
-  // Raw SQL: bypasses the typed Prisma client (which can be stale on
-  // Windows dev when prisma generate's query_engine.dll rename is blocked
-  // by an active tsx process); the SELECT path against the same column
-  // already uses raw SQL throughout this codebase.
-  await prisma.$executeRawUnsafe(
-    `UPDATE manager_summary SET has_transfer_history = true WHERE entry_id = $1`,
-    entryId,
-  );
+  if (!sourceSeason) throw new Error("Cannot store transfers without a season");
+  await prisma.$transaction([
+    prisma.$executeRaw`INSERT INTO analytics_manager_sources(season,entry_id,kind,payload)
+      VALUES (${sourceSeason.value},${entryId},'transfers',${JSON.stringify(transfers)}::jsonb)
+      ON CONFLICT(season,entry_id,kind) DO UPDATE SET payload=excluded.payload,fetched_at=now()`,
+    prisma.manager_summary.update({
+      where: { entry_id: entryId },
+      data: { has_transfer_history: true },
+    }),
+  ]);
 };
 
 // ---- Stratum A / B / C: paginated standings ----
@@ -656,7 +628,8 @@ const ingestTransfersForEntry = async (
 //
 // The cursor stored in `app_metadata` is the *iteration index* (0-based
 // step count within the current cycle), not the raw page number. When a
-// cycle completes, the cursor wraps back to 0.
+// cycle completes, the cursor stays at the end until the collector starts
+// the next live pass or changes phase.
 type StratumWalk = {
   cursorKey: string;
   numSteps: number;
@@ -687,11 +660,7 @@ const ingestFromStandings = async ({
   // state.
   let idx = await readIntCursor(walk.cursorKey, 0);
   if (idx < 0) idx = 0;
-  if (idx >= walk.numSteps) {
-    if (!isLiveCurrentGw) return;
-    idx = 0;
-    await writeIntCursor(walk.cursorKey, idx);
-  }
+  if (idx >= walk.numSteps) return;
 
   while (
     !governor.shouldAbort &&
@@ -721,7 +690,6 @@ const ingestFromStandings = async ({
       completedEntries = 0;
     for (let i = 0; i < entries.length; i += HISTORY_BATCH_SIZE) {
       if (governor.shouldAbort) break;
-      if (stats.processed >= budget) break;
 
       const batch = entries.slice(i, i + HISTORY_BATCH_SIZE);
       const outcomes = await Promise.all(
@@ -774,7 +742,7 @@ const ingestFromStandings = async ({
     console.info(
       `[populateManagers] Stratum ${walk.stratum} complete for this GW.`,
     );
-    await writeIntCursor(walk.cursorKey, isLiveCurrentGw ? 0 : walk.numSteps);
+    await writeIntCursor(walk.cursorKey, walk.numSteps);
   }
 };
 
@@ -849,14 +817,15 @@ export const waitForFollowupCapacity = async (
   return false;
 };
 
-export const finalizedBenchmarkAvailable = async (
+export const benchmarkAvailable = async (
   season: string,
   gw: number,
+  requireFinal = true,
 ): Promise<boolean> => {
   const [published] = await prisma.$queryRaw<Array<{ ready: boolean }>>`
     SELECT EXISTS(SELECT 1 FROM analytics_publications p JOIN analytics_benchmarks b ON b.id=p.benchmark_id
       WHERE p.season=${season} AND p.gw=${gw} AND b.calculation_version=${CALCULATION_VERSION}
-        AND (b.payload->>'finalized')::boolean)
+        AND (NOT ${requireFinal} OR (b.payload->>'finalized')::boolean))
       AND NOT EXISTS(SELECT 1 FROM analytics_jobs j WHERE j.key=${`benchmark:${season}:${gw}`} AND j.status='failed') AS ready`;
   return published?.ready ?? false;
 };
@@ -901,7 +870,8 @@ export const populateManagers = async (
       return;
     }
 
-    const { season } = await seasonState();
+    const { season, bulkRevision } = await seasonState();
+    const liveRevisionKey = `analytics_live_sample_revision:${season}:${currentGw}`;
     const populationKey = `analytics_sample_population:${season}:${currentGw}`;
     const storedPopulation = await prisma.app_metadata.findUnique({
       where: { key: populationKey },
@@ -924,19 +894,19 @@ export const populateManagers = async (
       samplePages(
         1,
         Math.min(200, Math.ceil(population / 50)),
-        200,
+        isLiveCurrentGw ? LIVE_SAMPLE_PAGES[0] : 200,
         `${season}:${currentGw}:1`,
       ),
       samplePages(
         201,
         Math.min(2000, Math.ceil(population / 50)),
-        200,
+        isLiveCurrentGw ? LIVE_SAMPLE_PAGES[1] : 200,
         `${season}:${currentGw}:2`,
       ),
       samplePages(
         2001,
         Math.ceil(population / 50),
-        400,
+        isLiveCurrentGw ? LIVE_SAMPLE_PAGES[2] : 400,
         `${season}:${currentGw}:3`,
       ),
     ];
@@ -1031,36 +1001,57 @@ export const populateManagers = async (
     // Cursors are now iteration indices (0-based) within their walk's
     // `numSteps`. Old deploys stored raw page numbers; values out of
     // [0, numSteps) get treated as "fresh start" by ingestFromStandings.
-    const aIdx = await readIntCursor(CURSOR_KEY_A, 0);
-    const bIdx = await readIntCursor(CURSOR_KEY_B, 0);
-    const cIdx = await readIntCursor(CURSOR_KEY_C, 0);
-
-    // Treat A/B as "done for this pass" only when the cursor sits at the
-    // end of the iteration range. C never goes "done" on the same
-    // condition because we want to keep refilling its sample (cycle wraps
-    // each time A and B finish a pass).
-    const aDone = !isLiveCurrentGw && aIdx >= walkA.numSteps;
-    const bDone = !isLiveCurrentGw && bIdx >= walkB.numSteps;
-    const cDone = !isLiveCurrentGw && cIdx >= walkC.numSteps;
-
-    // Budget allocation: keep A moving while it has work, but always reserve
-    // the bulk of the budget for C so the deep tail fills as quickly as
-    // possible. C is now a systematic standings walk (1-in-20), unbiased
-    // by construction — sample size is the only remaining lever for
-    // accuracy, hence the large allocation.
-    let budgetA = 0;
-    let budgetB = 0;
-    if (!aDone) {
-      budgetA = Math.min(BUDGET_A_WHILE_RUNNING, MAX_MANAGERS_PER_RUN);
+    let [aIdx, bIdx, cIdx] = await Promise.all([
+      readIntCursor(CURSOR_KEY_A, 0),
+      readIntCursor(CURSOR_KEY_B, 0),
+      readIntCursor(CURSOR_KEY_C, 0),
+    ]);
+    if (
+      isLiveCurrentGw &&
+      aIdx >= walkA.numSteps &&
+      bIdx >= walkB.numSteps &&
+      cIdx >= walkC.numSteps
+    ) {
+      // The previous publication stays readable while its live roster is replaced.
+      const [current] = await prisma.$queryRaw<
+        Array<{ active: boolean; revision: string | null }>
+      >`
+        SELECT EXISTS(SELECT 1 FROM analytics_jobs WHERE key=${`benchmark:${season}:${currentGw}`} AND status IN ('queued','running')) AS active,
+          (SELECT value FROM app_metadata WHERE key=${liveRevisionKey}) AS revision`;
+      if (!current?.active && current?.revision !== bulkRevision) {
+        await clearCurrentGwSampleRows(currentGw);
+        await writeIntCursor(CURSOR_KEY_A, 0);
+        await writeIntCursor(CURSOR_KEY_B, 0);
+        await writeIntCursor(CURSOR_KEY_C, 0);
+        [aIdx, bIdx, cIdx] = [0, 0, 0];
+      }
     }
-    const remainingAfterA = MAX_MANAGERS_PER_RUN - budgetA;
-    if (!bDone) {
-      // Once C has reached its target for this GW, spend the idle capacity
-      // on B so finalization converges in a few cron ticks instead of hours.
-      const budgetBCap = cDone ? remainingAfterA : BUDGET_B_WHILE_RUNNING;
-      budgetB = Math.min(budgetBCap, remainingAfterA);
-    }
-    const budgetC = cDone ? 0 : MAX_MANAGERS_PER_RUN - budgetA - budgetB;
+
+    const aDone = aIdx >= walkA.numSteps;
+    const bDone = bIdx >= walkB.numSteps;
+    const cDone = cIdx >= walkC.numSteps;
+    const runBudget = isLiveCurrentGw
+      ? Math.min(2_000, MAX_MANAGERS_PER_RUN)
+      : MAX_MANAGERS_PER_RUN;
+    const liveBandBudget = Math.floor(runBudget / 4);
+    const budgetA = aDone
+      ? 0
+      : Math.min(
+          runBudget,
+          isLiveCurrentGw ? liveBandBudget : BUDGET_A_WHILE_RUNNING,
+        );
+    const remainingAfterA = runBudget - budgetA;
+    const budgetB = bDone
+      ? 0
+      : Math.min(
+          remainingAfterA,
+          cDone
+            ? remainingAfterA
+            : isLiveCurrentGw
+              ? liveBandBudget
+              : BUDGET_B_WHILE_RUNNING,
+        );
+    const budgetC = cDone ? 0 : remainingAfterA - budgetB;
 
     console.info(
       `[populateManagers] Starting: currentGw ${currentGw}${isLiveCurrentGw ? " live" : ""}, A idx ${aIdx}/${walkA.numSteps} (budget ${budgetA}), B idx ${bIdx}/${walkB.numSteps} (budget ${budgetB}), C idx ${cIdx}/${walkC.numSteps} (target ${STRATUM_C_TARGET_MANAGERS}, budget ${budgetC}), samplePicks ${INGEST_SAMPLE_PICKS}, sampleTransfers ${INGEST_SAMPLE_TRANSFERS}`,
@@ -1109,7 +1100,21 @@ export const populateManagers = async (
       throw new Error(
         "Manager collection stopped after repeated upstream failures",
       );
-    if (!isLiveCurrentGw) {
+    if (isLiveCurrentGw) {
+      const cursors = await Promise.all(
+        [walkA, walkB, walkC].map((walk) => readIntCursor(walk.cursorKey, 0)),
+      );
+      if (
+        [walkA, walkB, walkC].every(
+          (walk, i) => (cursors[i] ?? 0) >= walk.numSteps,
+        )
+      )
+        await prisma.app_metadata.upsert({
+          where: { key: liveRevisionKey },
+          create: { key: liveRevisionKey, value: bulkRevision },
+          update: { value: bulkRevision },
+        });
+    } else {
       const [finalAIdx, finalBIdx, finalCIdx] = await Promise.all([
         readIntCursor(CURSOR_KEY_A, 0),
         readIntCursor(CURSOR_KEY_B, 0),
@@ -1152,13 +1157,13 @@ export const populateManagers = async (
         throw err;
       }
     } else if (!governor.shouldAbort) {
-      const sampleFinal =
-        !isLiveCurrentGw &&
+      const sampleComplete =
+        isLiveCurrentGw ||
         (await readIntCursor(SAMPLE_GW_FINALIZED_KEY, 0)) === 1;
       const { season } = await seasonState({ allowBulkRefresh: true });
       if (
-        !sampleFinal ||
-        !(await finalizedBenchmarkAvailable(season, currentGw))
+        !sampleComplete ||
+        !(await benchmarkAvailable(season, currentGw, !isLiveCurrentGw))
       ) {
         await rebuildManagerReadModels({
           rangeBuckets: "latest",
@@ -1166,7 +1171,7 @@ export const populateManagers = async (
         });
       } else {
         console.info(
-          "[populateManagers] Finalized benchmark is current; idle rebuild skipped",
+          "[populateManagers] Published benchmark is current; idle rebuild skipped",
         );
       }
     }

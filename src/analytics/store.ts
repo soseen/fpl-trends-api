@@ -1,6 +1,7 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import { createHash, randomUUID } from "node:crypto";
 import { z } from "zod";
+import type { Prisma } from "@prisma/client";
 import { gzip } from "node:zlib";
 import { promisify } from "node:util";
 import { prisma } from "../database/client.js";
@@ -14,6 +15,7 @@ import { AnalyticsError } from "./errors.js";
 
 export type BenchmarkContext = {
   season: string;
+  bulkRevision: string;
   revision: string;
   snapshots: ReadonlyMap<number, Benchmark>;
 };
@@ -75,6 +77,7 @@ export const loadBenchmarks = async (
   }
   return {
     season,
+    bulkRevision,
     revision: createHash("sha256")
       .update(
         `${CALCULATION_VERSION}:${season}:${bulkRevision}:${rows.map((r) => r.id).join(":")}`,
@@ -142,15 +145,7 @@ export const publishBenchmark = async (
         throw new Error("Benchmark changed during follow-up collection; retry");
     }
     if (job) {
-      const lease = await tx.$queryRaw<
-        Array<{ id: string }>
-      >`SELECT id FROM analytics_jobs WHERE id=${job.id}::uuid AND lease_token=${job.lease_token}::uuid AND status='running' FOR UPDATE`;
-      if (!lease.length)
-        throw new AnalyticsError(
-          "lease_lost",
-          "This benchmark build was superseded.",
-          false,
-        );
+      await assertJobLease(tx, job);
     }
     await tx.$executeRaw`INSERT INTO analytics_benchmarks(id,season,gw,calculation_version,source_revision,payload,source_payload,followup_payload) VALUES (${id}::uuid,${value.season},${value.gw},${CALCULATION_VERSION},${value.sourceRevision},${JSON.stringify(value)}::jsonb,${compressed},${followupPayload}::jsonb)`;
     await tx.$executeRaw`INSERT INTO analytics_publications(season,gw,benchmark_id) VALUES (${value.season},${value.gw},${id}::uuid) ON CONFLICT(season,gw) DO UPDATE SET benchmark_id=excluded.benchmark_id,published_at=now()`;
@@ -161,7 +156,7 @@ export const publishBenchmark = async (
 export const jobSchema = z.object({
   id: z.string().uuid(),
   key: z.string(),
-  kind: z.enum(["benchmark", "manager"]),
+  kind: z.enum(["benchmark", "manager", "profile"]),
   season: z.string(),
   entry_id: z.number().int().nullable(),
   start_gw: z.number().int(),
@@ -170,6 +165,17 @@ export const jobSchema = z.object({
   lease_token: z.string().uuid(),
 });
 export type Job = z.infer<typeof jobSchema>;
+export const assertJobLease = async (
+  tx: Prisma.TransactionClient,
+  job: Job,
+): Promise<void> => {
+  const lease = await tx.$queryRaw<Array<{ id: string }>>`
+    SELECT id FROM analytics_jobs
+    WHERE id=${job.id}::uuid AND lease_token=${job.lease_token}::uuid AND status='running' FOR UPDATE`;
+  if (!lease.length)
+    throw new AnalyticsError("lease_lost", "This job was superseded.", false);
+};
+
 export const enqueue = async (input: {
   key: string;
   kind: Job["kind"];
@@ -184,10 +190,16 @@ export const enqueue = async (input: {
     ON CONFLICT(key) DO UPDATE SET status='queued',attempts=0,error_code=null,error_message=null,available_at=now(),updated_at=now()
     WHERE analytics_jobs.status IN ('succeeded','failed') AND analytics_jobs.available_at <= now()`;
 };
-export const claimJob = async (benchmarksOnly = false): Promise<Job | null> => {
+export type JobLane = "all" | "profile" | "background";
+export const claimJob = async (
+  benchmarksOnly = false,
+  lane: JobLane = "all",
+): Promise<Job | null> => {
   const rows = await prisma.$queryRaw<unknown[]>`WITH candidate AS (
-    SELECT id FROM analytics_jobs WHERE (${benchmarksOnly}=false OR kind='benchmark') AND ((status='queued' AND available_at<=now()) OR (status='running' AND lease_until<now()))
-    ORDER BY CASE kind WHEN 'manager' THEN 0 ELSE 1 END,created_at FOR UPDATE SKIP LOCKED LIMIT 1
+    SELECT id FROM analytics_jobs WHERE (${benchmarksOnly}=false OR kind='benchmark')
+    AND (${lane}='all' OR (${lane}='profile')=(kind='profile'))
+    AND ((status='queued' AND available_at<=now()) OR (status='running' AND lease_until<now()))
+    ORDER BY CASE kind WHEN 'profile' THEN 0 WHEN 'benchmark' THEN 1 ELSE 2 END,created_at FOR UPDATE SKIP LOCKED LIMIT 1
   ) UPDATE analytics_jobs j SET status='running',attempts=attempts+1,lease_token=${randomUUID()}::uuid,lease_until=now()+interval '90 seconds',heartbeat_at=now(),updated_at=now()
     FROM candidate c WHERE j.id=c.id RETURNING j.*`;
   return rows[0] ? jobSchema.parse(rows[0]) : null;

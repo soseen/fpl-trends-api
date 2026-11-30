@@ -96,18 +96,22 @@ Bulk endpoints are cached globally until `populate` invalidates them:
 My Trends uses one prepared-analysis endpoint:
 
 - GET /api/manager/:id/analysis?start=N&end=M
-- 200: validated saved bundle, possibly stale while refreshing
-- 202: background preparation queued/running
+- 200 returns personal results with optional sections pending, or a saved
+  full analysis while it refreshes
+- 202 means the first personal result is queued or running
 - 404/503: explicit typed failure
 
 The former seven manager routes are retired. All seven calculations remain in
 worker-prepared sections. See docs/analytics-rollout.md for release sequencing,
 math definitions, bounded retention, calibration and recovery.
 
-Use cachedJson for bulk responses. Manager HTTP handlers must only read prepared
-results/publication IDs and enqueue jobs; never call FPL or population calculators.
+Use cachedJson for bulk responses. Manager HTTP handlers read prepared profiles,
+results, and publication IDs and enqueue jobs. The worker calls FPL and runs
+population calculations.
 The worker entry point is src/analytics/worker.ts (analytics:worker); production
 PM2 config runs fpl-trends-api and fpl-trends-analytics separately.
+The analytics worker reserves one slot for personal results alongside one slot
+for benchmarks and detailed analysis.
 
 ## Data And Season Model
 
@@ -154,7 +158,9 @@ Manager analytics:
 - `manager_pick_elements`: lazy full XV for team-impact endpoints
 - `manager_cumulative`: running manager totals by GW, used for fast range
   subtraction
-- `manager_transfers`: full transfer history rows
+- `manager_transfers`: fallback for transfer history stored by older releases
+- `analytics_manager_profiles`: shared personal results across a manager's ranges
+- `analytics_manager_sources`: validated transfer snapshots and pick freshness records
 - `stratum_captain_picks_gw`: pre-aggregated captain rates
 - `stratum_gw_running_stats`: per-stratum running aggregate snapshots
 
@@ -179,6 +185,9 @@ benchmarks, compressed replay input, durable jobs and prepared manager results.
 - Legacy aggregate tables have been retired and emptied. `check-local-state`
   inspects publication/job state; do not rebuild cumulative tables for serving.
 - Working-fact pruning is enabled with strict final-sample/archive guards.
+- The live collector samples up to 2,000 managers and collects the full sample
+  after FPL confirms the GW. Collection and benchmark builds require 4 GiB
+  free. Personal results have a separate worker slot.
 
 ## Known Risks
 

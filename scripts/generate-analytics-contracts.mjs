@@ -73,8 +73,8 @@ const declarations = sources
   .join("\n");
 const envelope = `
 const errorSchema=z.object({code:z.string(),message:z.string(),retryable:z.boolean()});
-const section=<T extends z.ZodType>(data:T)=>z.discriminatedUnion("status",[z.object({status:z.literal("ready"),data}),z.object({status:z.literal("error"),error:errorSchema})]);
-export const ReadyAnalysisSchema=z.object({state:z.literal("ready"),season:z.string(),entryId:z.number().int(),startGw:z.number().int(),endGw:z.number().int(),revision:z.string(),generatedAt:z.string().datetime(),stale:z.boolean(),sectionGeneratedAt:z.record(z.string(),z.string().datetime()),sectionErrors:z.record(z.string(),errorSchema),sections:z.object({
+const section=<T extends z.ZodType>(data:T)=>z.discriminatedUnion("status",[z.object({status:z.literal("ready"),data}),z.object({status:z.literal("pending"),message:z.string()}),z.object({status:z.literal("error"),error:errorSchema})]);
+export const ReadyAnalysisSchema=z.object({state:z.literal("ready"),season:z.string(),entryId:z.number().int(),startGw:z.number().int(),endGw:z.number().int(),revision:z.string(),generatedAt:z.string().datetime(),stale:z.boolean(),provisional:z.boolean().optional(),retryAfter:z.number().positive().optional(),sectionGeneratedAt:z.record(z.string(),z.string().datetime()),sectionErrors:z.record(z.string(),errorSchema),sections:z.object({
 summary:section(ManagerSummarySchema),trajectory:section(ManagerTrajectorySchema),rangeRank:section(ManagerRangeRankSchema),comparison:section(ManagerComparisonSchema),teamImpact:section(TeamImpactSchema),transfers:section(ManagerTransfersSchema),captainImpact:section(CaptainImpactSchema)
 })});
 export type ReadyAnalysis=z.infer<typeof ReadyAnalysisSchema>;

@@ -4,18 +4,8 @@ import { AnalyticsError, errorInfo } from "../analytics/errors.js";
 import { prisma } from "../database/client.js";
 import { fetchEntryTransfers, type FplTransfer } from "./fetchTransfers.js";
 
-// Lazy resolver for one manager's full transfer history. Mirrors the shape
-// of resolvePicks.ts:
-//   - reads what's already persisted in `manager_transfers` for the entry
-//   - falls back to a single FPL fetch if the row is empty AND the manager
-//     hasn't been marked has_transfer_history yet
-//   - upserts the result
-//   - dedups concurrent in-flight calls by entry id (so the /transfers and
-//     /comparison endpoints firing in parallel from My Trends share one
-//     FPL call rather than two)
-//
-// Unlike picks, the entire transfer history is one HTTP call (FPL returns
-// the manager's full season at once). No batching needed.
+// The validated transfer snapshot preserves chronology and repeated moves.
+// Older accounts can still have only relational rows until FPL is reachable.
 
 export type TransferRow = {
   entry_id: number;
@@ -42,35 +32,6 @@ const readPersisted = async (entryId: number): Promise<TransferRow[]> => {
     ORDER BY gw ASC
     `,
     entryId,
-  );
-};
-
-const persist = async (
-  entryId: number,
-  transfers: ReadonlyArray<FplTransfer>,
-): Promise<void> => {
-  if (transfers.length === 0) return;
-  const values: unknown[] = [];
-  const tuples = transfers.map((t, i) => {
-    const base = i * 6;
-    values.push(
-      entryId,
-      t.event,
-      t.element_in,
-      t.element_out,
-      t.element_in_cost,
-      t.element_out_cost,
-    );
-    return `($${base + 1}, $${base + 2}, $${base + 3}, $${base + 4}, $${base + 5}, $${base + 6})`;
-  });
-  await prisma.$executeRawUnsafe(
-    `
-    INSERT INTO manager_transfers
-      (entry_id, gw, in_element, out_element, in_cost, out_cost)
-    VALUES ${tuples.join(", ")}
-    ON CONFLICT (entry_id, gw, in_element, out_element) DO NOTHING
-    `,
-    ...values,
   );
 };
 
@@ -154,10 +115,10 @@ const resolveImpl = async (entryId: number): Promise<ResolvedTransfers> => {
     return { rows: persisted, incomplete: true };
   }
 
-  if (season)
+  if (season) {
     await prisma.$executeRaw`INSERT INTO analytics_manager_sources(season,entry_id,kind,payload) VALUES (${season.value},${entryId},'transfers',${JSON.stringify(fetched)}::jsonb) ON CONFLICT(season,entry_id,kind) DO UPDATE SET payload=excluded.payload,fetched_at=now()`;
-  await persist(entryId, fetched);
-  await setHasTransferHistory(entryId, true);
+    await setHasTransferHistory(entryId, true);
+  }
 
   return { rows: normalized(fetched), incomplete: false };
 };

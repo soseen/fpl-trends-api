@@ -104,6 +104,21 @@ publication pointers and caches atomically, preserving immutable replay archives
 
 ## Serving and preparation
 
+My Trends prepares a small personal snapshot per season and manager. Every
+range can reuse that snapshot for points and rank history while comparisons
+load. The worker reserves a slot for personal snapshots alongside a single
+slot for benchmark and detailed analysis jobs. A cold manager ID needs a
+successful FPL summary and history read. Cached personal results and completed
+range results remain available during a refresh.
+
+The live collector uses up to 2,000 managers across the three existing strata.
+It continues refreshing provisional benchmarks until FPL marks the scores
+checked, then collects the full final sample. Only finalized publications
+write a new replay archive. New transfer fetches use the validated source
+snapshot and new pick markers store freshness metadata. Existing transfer
+rows still support historical fallback. Collection and benchmark builds
+require at least 4 GiB free on the production filesystem.
+
 ```mermaid
 flowchart LR
   FPL[Official FPL] --> Collector[Bounded manager collector]
@@ -112,26 +127,38 @@ flowchart LR
   Worker --> Benchmarks[Immutable GW benchmarks + compressed replay sources]
   Benchmarks --> Worker
   Worker --> Results[Prepared manager/range results]
+  FPL --> Profiles[Personal profile worker slot]
+  Profiles --> Personal[One personal snapshot per manager and season]
   Browser --> API[Bounded API reads + queue admission]
   API --> Results
+  API --> Personal
   API --> Jobs[Durable PostgreSQL jobs]
+  Jobs --> Profiles
   Jobs --> Worker
 ```
 
-The API reads publication IDs, one prepared result and a job status. It neither
-scans sampled manager history nor calls FPL. A new manager/range returns 202 and
-the UI polls for preparation. Cold preparation still depends on FPL latency;
-moving that work to a worker does not make upstream calls instantaneous. Ready
-results expire after five minutes (30 seconds for partial results), and stay
-available during refreshes. A failed refresh stops rapid polling and exposes
-an error with a manual retry. Each section records its own successful timestamp.
+The HTTP handler reads publication IDs, the saved range or personal snapshot,
+and job status. A first lookup without saved personal data returns HTTP 202
+while the worker fetches FPL summary and history. A saved snapshot returns
+HTTP 200 for any eligible range, with optional sections pending until the
+worker has the required benchmarks. A first lookup still depends on FPL
+availability and latency. The client follows the server retry interval while
+work is pending and refreshes live results once per minute.
+
+Personal snapshots are fresh for one minute for an unchecked end GW and five
+minutes for a checked end GW. Prepared range results refresh after one minute
+with a provisional benchmark, five minutes with a finalized benchmark, or
+30 seconds after a partial failure. Saved results remain available during
+refreshes. Failed refreshes slow polling and expose a manual retry. Each
+section records its last successful timestamp.
 
 The separate read pool has four connections, a 1.5-second acquisition limit and
 a two-second PostgreSQL statement deadline. Queue admission limits pending work
-to roughly 2,000 total jobs and three per manager (concurrent admissions can
-slightly exceed these soft limits). Existing IP limits remain in force. One
+to roughly 2,000 total jobs and three detail jobs per manager, with a single
+deduplicated profile job per manager and season. Concurrent admissions can
+slightly exceed the soft limits. Existing IP limits remain in force. The
 worker claims jobs with `FOR UPDATE SKIP LOCKED`, renewable leases, token-fenced
-publication and bounded retries. Dependency waits do not consume retry attempts.
+publication and bounded retries. Dependency waits leave the retry budget intact.
 CPU work yields between range calculations so lease renewal remains responsive.
 Manager fetch clients share a Retry-After cooldown after an FPL 429; the worker
 continues DB-only benchmark jobs while postponing new manager hydration.
@@ -139,13 +166,16 @@ continues DB-only benchmark jobs while postponing new manager hydration.
 Benchmarks are keyed by season/GW/calculation version. Publishing inserts an
 immutable generation and changes its pointer in one transaction. A manager job
 pins every required GW generation. The response revision also includes the bulk
-refresh version. Bulk writes block new calculation work until they complete;
-a failed bulk write leaves the guard active until a successful populate rerun.
+refresh version. Bulk writes block benchmark and detailed range calculations
+until they complete. A failed bulk write leaves that guard active until a
+successful populate rerun. The personal snapshot slot remains available.
 If PostgreSQL can still read but rejects refresh writes (for example, disk
 exhaustion), the API serves the saved bundle with a refresh error; a cold lookup
-returns a typed failure. Older prepared results remain readable. Two benchmark generations per GW are
-retained. Manager caches retain the latest 20 ranges after a ten-minute grace
-period, and expire abandoned results after seven days. Increment `CALCULATION_VERSION` when changing published mathematics,
+returns a typed failure. Two benchmark generations per GW are retained.
+Maintenance targets 5,000 personal snapshots and 5,000 prepared range
+results across seasons, with up to 20 ranges per manager and season. The size
+limits allow a ten-minute grace period. Unused results age out after seven
+days. Increment `CALCULATION_VERSION` when changing published mathematics,
 then republish all GWs and regenerate manager results.
 
 ## Definitions and accuracy
@@ -249,11 +279,30 @@ samples retain their source standings page. Legacy rows without that provenance
 use inferred rank blocks, reported explicitly as inferredClusters; their reports
 need extra caution. It does
 not certify arbitrary-range accuracy or provide cluster-aware confidence
-intervals. There is no public census answer for arbitrary partial ranges. The UI
-therefore labels its bar **sample coverage**, not numerical accuracy. Run and
-retain calibration reports on representative production snapshots before rollout.
+intervals. Arbitrary-range ranks remain estimates. The UI shows an **Accuracy**
+meter whose color reflects sample coverage and freshness. It conveys a
+qualitative level. Run and retain calibration reports on representative
+production snapshots before rollout.
 
 ## Validation and release sequence
+
+### Progressive My Trends release
+
+1. Stage both builds and keep the previous artifacts available for rollback.
+   Build the SPA with `API_BASE_URL=/api`. Apply the additive migration
+   `20261130110000_personal_analytics` with `npm run migrate`. If
+   `ANALYTICS_READ_DATABASE_URL` uses a restricted role, grant that role
+   `SELECT` on `analytics_manager_profiles` with `ops/postgresql-roles.sql`.
+2. Activate the API, analytics worker and SPA in the same release window. Check
+   `/api/health/live` and record `/api/health/ready`. Readiness can report
+   missing benchmarks while the API serves personal results. Check available
+   disk before running any collector or rebuild.
+3. Test a new manager ID on a range ending in the latest GW, then change the
+   range for the same ID and verify that HTTP 200 includes personal results.
+   Check a settled range with an existing publication for detailed sections.
+   Use the browser to verify the slider and Accuracy meter.
+
+### Initial publication cutover
 
 1. Review both repository diffs together. Run `npm ci`, backend `build`, `lint`,
    `contracts:check`, `test`, and frontend `typecheck`, `lint`, `build`. Release validation passed all 84 tests with no skips, both builds and type

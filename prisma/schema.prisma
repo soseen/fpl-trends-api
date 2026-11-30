@@ -738,6 +738,16 @@ model analytics_manager_results {
   @@index([expires_at], map: "analytics_manager_results_expiry_idx")
 }
 
+model analytics_manager_profiles {
+  season       String   @db.VarChar(10)
+  entry_id     Int
+  payload      Json
+  generated_at DateTime @default(now()) @db.Timestamptz
+
+  @@id([season, entry_id])
+  @@index([generated_at(sort: Desc)], map: "analytics_manager_profiles_generated_idx")
+}
+
 model analytics_manager_sources {
   season     String   @db.VarChar(10)
   entry_id   Int

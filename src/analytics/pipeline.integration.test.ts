@@ -84,6 +84,15 @@ void test(
         "utf8",
       ),
     );
+    await admin.query(
+      await fs.readFile(
+        new URL(
+          "../../prisma/migrations/20261130110000_personal_analytics/migration.sql",
+          import.meta.url,
+        ),
+        "utf8",
+      ),
+    );
     url.searchParams.set("schema", schema);
     url.searchParams.set("options", `-c search_path=${schema}`);
     process.env["DATABASE_URL"] = url.toString();
@@ -182,7 +191,9 @@ void test(
       "./http.js"
     );
     const { closeReadDatabase } = await import("./readDatabase.js");
-    const { prepareManager } = await import("./managerAnalysis.js");
+    const { prepareManager, prepareManagerProfile } = await import(
+      "./managerAnalysis.js"
+    );
     const { buildBenchmark } = await import("./buildBenchmark.js");
     const { readComparison, readExposure } = await import("./readers.js");
     const app = express();
@@ -348,11 +359,106 @@ void test(
         },
       );
       await t.test(
+        "a missing end benchmark never blocks personal points, and a provisional sample upgrades the same range",
+        async () => {
+          const { ReadyAnalysisSchema } = await import(
+            "./contracts.generated.js"
+          );
+          const publication = (
+            await admin.query<{ benchmark_id: string }>(
+              "DELETE FROM analytics_publications WHERE season='2026-27' AND gw=3 RETURNING benchmark_id",
+            )
+          ).rows[0]!;
+          try {
+            await admin.query(
+              "INSERT INTO app_metadata VALUES ('analytics_bulk_refresh_in_progress','1')",
+            );
+            const partialRange = `${base}/2/analysis?start=2&end=3`;
+            const allGameweeks = `${base}/2/analysis?start=1&end=3`;
+            const initial = await fetch(partialRange);
+            assert.equal(initial.status, 202);
+            assert.equal((await fetch(allGameweeks)).status, 202);
+            const job = await claimJob(false, "profile");
+            assert.ok(job);
+            assert.equal(job.entry_id, 2);
+            await prepareManagerProfile(job);
+            await finishJob(job);
+            assert.equal(await claimJob(false, "profile"), null);
+            for (const [url, points, official] of [
+              [partialRange, 24, null],
+              [allGameweeks, 36, 5000],
+            ] as const) {
+              const response = await fetch(url);
+              assert.equal(response.status, 200);
+              const ready = ReadyAnalysisSchema.parse(await response.json());
+              assert.equal(ready.sections.summary.status, "ready");
+              assert.equal(ready.sections.trajectory.status, "ready");
+              assert.equal(ready.sections.comparison.status, "pending");
+              assert.ok(ready.sections.rangeRank.status === "ready");
+              assert.equal(ready.sections.rangeRank.data.range_total, points);
+              assert.equal(ready.sections.rangeRank.data.range_rank, official);
+              assert.equal(
+                ready.sections.rangeRank.data.sample_status,
+                "unavailable",
+              );
+              assert.equal(ready.retryAfter, 20);
+            }
+            assert.equal(await claimJob(false, "background"), null);
+
+            await admin.query(
+              "UPDATE app_metadata SET value='0' WHERE key='analytics_bulk_refresh_in_progress'",
+            );
+            const provisional = (
+              await admin.query<{ payload: unknown }>(
+                "SELECT payload FROM analytics_benchmarks WHERE id=$1",
+                [publication.benchmark_id],
+              )
+            ).rows[0]!.payload;
+            const { benchmarkSchema } = await import("./model.js");
+            await publishBenchmark({
+              ...benchmarkSchema.parse(provisional),
+              finalized: false,
+            });
+            assert.equal((await fetch(partialRange)).status, 200);
+            const upgrade = await claimJob(false, "background");
+            assert.ok(upgrade);
+            assert.equal(upgrade.kind, "manager");
+            await prepareManager(upgrade);
+            await finishJob(upgrade);
+            const updated = ReadyAnalysisSchema.parse(
+              await (await fetch(partialRange)).json(),
+            );
+            assert.ok(updated.sections.rangeRank.status === "ready");
+            assert.equal(
+              updated.sections.rangeRank.data.sample_status,
+              "refreshing",
+            );
+            assert.ok(updated.sections.rangeRank.data.range_rank !== null);
+            assert.equal(updated.sections.rangeRank.data.range_total, 24);
+          } finally {
+            await admin.query(
+              "DELETE FROM app_metadata WHERE key='analytics_bulk_refresh_in_progress'",
+            );
+            await admin.query(
+              "INSERT INTO analytics_publications(season,gw,benchmark_id) VALUES ('2026-27',3,$1) ON CONFLICT(season,gw) DO UPDATE SET benchmark_id=excluded.benchmark_id",
+              [publication.benchmark_id],
+            );
+          }
+        },
+      );
+      await t.test(
         "API queues work, worker hydrates it, and subsequent reads return a validated complete bundle",
         async () => {
           const initial = await fetch(`${base}/1/analysis?start=1&end=3`);
           assert.equal(initial.status, 202);
-          const job = await claimJob();
+          const profileJob = await claimJob(false, "profile");
+          assert.ok(profileJob);
+          await prepareManagerProfile(profileJob);
+          await finishJob(profileJob);
+          const personal = await fetch(`${base}/1/analysis?start=1&end=3`);
+          assert.equal(personal.status, 200);
+
+          const job = await claimJob(false, "background");
           assert.ok(job);
           await prepareManager(job);
           await finishJob(job);
@@ -572,7 +678,7 @@ void test(
           assert.ok(job);
           const { errorInfo } = await import("./errors.js");
           try {
-            await prepareManager(job);
+            await prepareManagerProfile(job);
             assert.fail("A missing manager must not publish a result");
           } catch (error) {
             const info = errorInfo(error);
@@ -921,15 +1027,15 @@ void test(
           };
           await save(1, [...elite, manager(2, 2), manager(3, 3)]);
           await save(3, [manager(1, 1), manager(2, 2), manager(3, 3)]);
-          const { finalizedBenchmarkAvailable } = await import(
+          const { benchmarkAvailable } = await import(
             "../database/populateManagers.js"
           );
-          assert.equal(await finalizedBenchmarkAvailable("2026-27", 3), true);
-          assert.equal(await finalizedBenchmarkAvailable("2026-27", 4), false);
+          assert.equal(await benchmarkAvailable("2026-27", 3), true);
+          assert.equal(await benchmarkAvailable("2026-27", 4), false);
           await admin.query(
             "INSERT INTO analytics_jobs(id,key,kind,season,start_gw,end_gw,status) VALUES ('00000000-0000-4000-8000-000000000099','benchmark:2026-27:3','benchmark','2026-27',3,3,'failed') ON CONFLICT(key) DO UPDATE SET status='failed'",
           );
-          assert.equal(await finalizedBenchmarkAvailable("2026-27", 3), false);
+          assert.equal(await benchmarkAvailable("2026-27", 3), false);
           await admin.query(
             "DELETE FROM analytics_jobs WHERE key='benchmark:2026-27:3'",
           );
@@ -1002,6 +1108,7 @@ void test(
           for (const table of [
             "analytics_jobs",
             "analytics_manager_results",
+            "analytics_manager_profiles",
             "analytics_manager_sources",
             "analytics_publications",
             "manager_summary",

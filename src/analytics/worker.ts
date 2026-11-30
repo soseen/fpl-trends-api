@@ -2,16 +2,16 @@ import "dotenv/config";
 import { fileURLToPath } from "node:url";
 import { prisma } from "../database/client.js";
 import { buildBenchmark } from "./buildBenchmark.js";
-import { claimJob, finishJob, heartbeat } from "./store.js";
+import { claimJob, finishJob, heartbeat, type JobLane } from "./store.js";
 import { errorInfo } from "./errors.js";
-import { prepareManager } from "./managerAnalysis.js";
+import { prepareManager, prepareManagerProfile } from "./managerAnalysis.js";
 import { delay } from "../utils.js";
 import { maintainAnalytics } from "./maintenance.js";
 import { statfsSync } from "node:fs";
 import { fplBackoffRemaining } from "../managers/fplBackoff.js";
 
-export const runOneJob = async (): Promise<boolean> => {
-  const job = await claimJob(fplBackoffRemaining() > 0);
+export const runOneJob = async (lane: JobLane = "all"): Promise<boolean> => {
+  const job = await claimJob(fplBackoffRemaining() > 0, lane);
   if (!job) return false;
   const started = Date.now();
   let leaseLost = false;
@@ -39,7 +39,8 @@ export const runOneJob = async (): Promise<boolean> => {
           "Benchmark build withheld: less than 4 GiB disk headroom",
         );
       await buildBenchmark(job.season, job.end_gw, job);
-    } else await prepareManager(job);
+    } else if (job.kind === "profile") await prepareManagerProfile(job);
+    else await prepareManager(job);
     if (leaseLost) throw new Error("Worker lease was lost");
     await finishJob(job);
     console.info(
@@ -80,22 +81,38 @@ if (
   process.once("SIGINT", () => {
     stopping = true;
   });
-  let lastHeartbeat = 0,
-    lastMaintenance = 0;
+  const run = async (lane: JobLane): Promise<void> => {
+    let lastHeartbeat = 0;
+    let lastMaintenance = 0;
+    try {
+      do {
+        if (lane !== "profile" && Date.now() - lastHeartbeat > 20_000) {
+          await prisma.$executeRaw`INSERT INTO app_metadata(key,value) VALUES ('analytics_worker_heartbeat',${new Date().toISOString()} ) ON CONFLICT(key) DO UPDATE SET value=excluded.value`;
+          lastHeartbeat = Date.now();
+        }
+        const worked = await runOneJob(lane);
+        if (process.argv.includes("--once")) break;
+        if (lane !== "profile" && Date.now() - lastMaintenance > 60_000) {
+          await maintainAnalytics();
+          lastMaintenance = Date.now();
+        }
+        if (!worked) await delay(lane === "profile" ? 500 : 1000);
+      } while (!stopping);
+    } catch (error) {
+      stopping = true;
+      throw error;
+    }
+  };
   try {
-    do {
-      if (Date.now() - lastHeartbeat > 20_000) {
-        await prisma.$executeRaw`INSERT INTO app_metadata(key,value) VALUES ('analytics_worker_heartbeat',${new Date().toISOString()}) ON CONFLICT(key) DO UPDATE SET value=excluded.value`;
-        lastHeartbeat = Date.now();
-      }
-      const worked = await runOneJob();
-      if (process.argv.includes("--once")) break;
-      if (Date.now() - lastMaintenance > 60_000) {
-        await maintainAnalytics();
-        lastMaintenance = Date.now();
-      }
-      if (!worked) await delay(1000);
-    } while (!stopping);
+    if (process.argv.includes("--once")) await run("all");
+    else {
+      const results = await Promise.allSettled([
+        run("background"),
+        run("profile"),
+      ]);
+      for (const result of results)
+        if (result.status === "rejected") throw result.reason;
+    }
   } catch (error) {
     console.error(error);
     process.exitCode = 1;

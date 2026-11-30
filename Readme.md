@@ -152,12 +152,13 @@ Read endpoints are intentionally unauthenticated — the data they serve is publ
 | `GET`  | `/api/totalPlayersCount`                    | —          | `{ totalPlayers: number }`                                                                                 |
 | `GET`  | `/api/eventsData`                           | —          | Gameweek events                                                                                            |
 | `GET`  | `/api/populate`                             | **Bearer** | Triggers a full data refresh from the FPL API                                                              |
-| `GET`  | `/api/manager/:id/summary`                  | —          | Manager identity + season totals (proxies `/api/entry/{id}/`)                                              |
-| `GET`  | `/api/manager/:id/range-rank?start=X&end=Y` | —          | Estimated rank within GW range (see [Manager rank estimation](#manager-rank-estimation-my-trends))         |
-| `GET`  | `/api/manager/:id/trajectory?start=X&end=Y` | —          | Per-GW cumulative rank trajectory for the chart on `/my-trends`                                            |
-| `GET`  | `/api/manager/:id/comparison?start=X&end=Y` | —          | Stats vs sample average + top-10k (see [Manager comparison](#manager-comparison-sample-averages--top-10k)) |
+| `GET`  | `/api/manager/:id/analysis?start=X&end=Y`   | —          | Personal results and prepared details. See [Manager rank estimation](#manager-rank-estimation-my-trends). |
 
-The manager endpoints validate `:id` (positive integer ≤ 20M) and `start`/`end` (1 ≤ start ≤ end ≤ 38). They return `400` on invalid input, `404` if FPL doesn't recognise the entry, `502` on upstream FPL failures.
+The manager endpoint accepts entry IDs from 1 to 20,000,000 and ranges with
+`1 <= start <= end <= 38`. It returns HTTP 200 with saved analysis or personal
+results, HTTP 202 while a first profile loads, HTTP 400 for invalid input,
+HTTP 404 for an unknown manager, and HTTP 503 when preparation cannot proceed
+and there is no saved result.
 
 `/api/populate` returns `401 Unauthorized` if the bearer token is missing or wrong, and `503 Server not configured.` if `ADMIN_TOKEN` is unset on the server (fail-closed). Production cron does not use this route — it invokes `node dist/database/populateDatabase.js` directly, so the cron path is unaffected by the token guard. The HTTP route is for manual operator-initiated refreshes:
 
@@ -618,196 +619,41 @@ npm run populate
 
 ## Manager rank estimation (My Trends)
 
-The `/api/manager/:id/range-rank` endpoint returns an estimate of where a manager would rank if FPL re-ranked everyone using only the points scored within a chosen gameweek range. There's no FPL API for "rank in GW range X–Y", so we approximate it from a stratified sample of managers' per-GW points cached in `manager_history`.
+`GET /api/manager/:id/analysis?start=X&end=Y` returns the selected gameweek
+range. The API serves a prepared range when one is available. Otherwise, it
+derives points and rank history from a small season and manager profile and
+schedules any missing work. One profile works for every range. The first
+lookup for an uncached manager can return HTTP 202 while a dedicated worker
+slot fetches FPL summary and history.
 
-### How the estimate is computed
+For a range starting in GW1, the rank uses FPL's overall rank at the end of
+the selection when available. Other ranges use an estimate from the published
+rank buckets. Personal points reflect the weeks available in FPL history.
+Where the last selected GW has no result yet, the page shows which GW the
+displayed points are through.
 
-For an incoming request:
-
-1. Fetch the user live from FPL: `GET /entry/{id}/` and `GET /entry/{id}/history/`.
-2. Compute `userRangeTotal = Σ (points − event_transfers_cost)` over each GW in `[start, end]`.
-3. Resolve `STRATUM_C_MAX` dynamically as `MAX(events.ranked_count)` over finished GWs (currently ~12.6M and growing through the season).
-4. For each of the three strata, run a single SQL aggregate against `manager_history` to count how many _sampled_ managers in that stratum scored ≥ `userRangeTotal` over the range.
-5. Treat each stratum as a Bernoulli urn: extrapolate `higher_in_sample × STRATUM_TRUE_SIZE / total_probes` per stratum, then sum across all three. The denominator is **total probes** (active + inactive + trolling + fetch_failed), not the active subset — inactives' deleted-or-zero history sits below threshold and contributes to the denominator without inflating the numerator.
-6. **Cap** the final value at `events.ranked_count[endGw]`. Especially relevant for early-season ranges (only ~5.7M had ranks after GW 7).
-
-This replaced the older "scale within current stratum + flat 100k offset for strata above" approach (commits `820920d`, `023c25e`). Two head-to-head test cases against official FPL after the change:
-
-| Range   | Pre-fix output   | Final output    | Official  |
-| ------- | ---------------- | --------------- | --------- |
-| GW 1–7  | 2,187,021 (+57%) | ≈ 1,420k–1,460k | 1,424,951 |
-| GW 1–15 | 751,000 (+73%)   | ≈ 420k–460k     | 434,000   |
-
-### Strata
-
-| Stratum | Overall rank band                    | Sampling                                                                                    | Typical scaling factor               |
-| ------- | ------------------------------------ | ------------------------------------------------------------------------------------------- | ------------------------------------ |
-| A       | 1 – 10,000                           | full census via standings pages 1–200                                                       | ~1×                                  |
-| B       | 10,001 – 100,000                     | every 5th page from 201–2000 (1-in-5)                                                       | ~5×                                  |
-| C       | 100,001 – `MAX(events.ranked_count)` | random ID probing in `[1, 15,000,000]`, filtered to C range                                 | depends on probe count (~1000–2500×) |
-| —       | beyond `MAX(events.ranked_count)`    | not addressable — endpoint returns the user's overall rank with `confidence: "approximate"` | —                                    |
-
-`STRATUM_C_MAX` is dynamic. We previously hard-coded 10.4M, but FPL's ranked tail grows through the season — anyone past the static bound was silently un-rankable. Reading from `events.ranked_count` keeps stratum 3 sized to the actual population without redeploying every few weeks.
-
-### Activity / troll filter
-
-Each candidate's history is classified before insertion (see `src/managers/activityFilter.ts`):
-
-- **inactive** — no transfers (`event_transfers === 0`) across the most recent 8 finished GWs.
-- **trolling** — total `event_transfers_cost` > 60 across the season, OR any single GW with cost ≥ 20 (5+ extra hits).
-- **active** — anything else.
-
-The flag is recorded on `manager_summary.rejected_reason`, but per-GW history is **kept for every classification**. That's the change that fixed the 35% GW1–5 undercount — currently-inactive managers who scored well early were invisible to the rank count when their history was deleted.
-
-> **Why keep troll history too?** A "trolling" manager's net points (`points − event_transfers_cost`) is normal-or-below — a -20 hit cost in one GW pulls net _down_, not up. They don't systematically beat anyone, and forcibly excluding them via `rejected_reason` would re-introduce a small undercount. The flag still gates _comparison-average_ queries (hits/bench) where a single 60-hit account would skew the mean.
-
-### Defensive ingestion
-
-`src/database/populateManagers.ts` runs the sampler. It's designed to stay polite to the FPL API — there's no published rate limit, but we treat it as ~25 req/s sustainable.
-
-- **Concurrency**: batches of 8 concurrent fetches with a 300ms inter-batch delay (~25 req/s).
-- **Per-run cap**: at most **5,000 managers per invocation**. Each cron tick is short (~3.5 min) and resumes from a persistent cursor stored in `app_metadata`.
-- **Adaptive backoff** (`src/managers/rateLimitGovernor.ts`): on `429` / `503`, pause 5 minutes and double the inter-batch delay (honoring `Retry-After` if present). On timeout / `ECONNRESET`, pause 2 minutes. After 3 consecutive errors the run aborts cleanly and exits — cron will retry next tick.
-- **User-Agent** header identifies the app: `fpl-trends/1.0 (+https://fpltrends.live)` so FPL admins can throttle politely rather than IP-ban.
-- **Lockfile** at `<os.tmpdir()>/fpl-populate-managers.lock` prevents overlapping cron runs.
-
-### What `processEntry` does per manager
-
-For each manager touched in a run (5000/run cap):
-
-1. **Skip** if `last_checked_gw === currentGw` (already processed this GW).
-2. Fetch `/entry/{id}/history/` once → upsert `manager_summary` (with `rejected_reason` from the classifier) → upsert one `manager_history` row per GW (covers `points`, `event_transfers`, `event_transfers_cost`, `points_on_bench`).
-3. Inline picks ingestion: if `manager_picks(entry_id, currentGw)` is missing, fetch `/entry/{id}/event/{currentGw}/picks/` and upsert. **Only the latest finished GW** — historical depth is the [picks backfill](#backfill-scripts-one-off)'s job. Keeping inline calls bounded to one extra request per manager keeps the cron predictable (~5k extra calls per run regardless of backfill state).
-
-### Budget allocation per run
-
-Each invocation allocates the 5,000-entry budget across strata that still have work:
-
-```
-budget A (if not fully covered) = 2,500
-budget B (if not fully covered) = 1,500
-budget C (always)               = remainder (1,000–5,000)
-```
-
-Stratum C is intentionally always given budget so the deep tail starts to fill from day one rather than waiting for A and B to complete.
-
-### Cursors stored in `app_metadata`
-
-| Key                       | Tracks                                                                             |
-| ------------------------- | ---------------------------------------------------------------------------------- |
-| `manager_ingest_cursor_a` | Next page (1–200) for stratum A's standings walk                                   |
-| `manager_ingest_cursor_b` | Next page (201–2000, advancing by 5) for stratum B                                 |
-| _none for C_              | Stratum C uses random probing in `[1, 15_000_000]` — no cursor; just keeps probing |
-
-When stratum A or B is fully covered, its cursor wraps back to its start page so the sample refreshes over time.
-
-### Manual run
-
-```bash
-npm run populate-managers
-```
-
-Each invocation processes ≤ 5,000 entries then exits. Re-run as many times as you like; the cursor advances each time.
-
-### Production cron (recommended)
-
-Every 15 minutes — each run is short, polite, and self-limited:
-
-```cron
-*/15 * * * * cd /home/deploy/fpl-trends-api && /usr/bin/node dist/database/populateManagers.js >> /home/deploy/populate-managers.log 2>&1
-```
-
-For a cold-start (fresh server), expect ~12 hours of wall time spread across the day before the sample is dense enough to give `confidence: "estimated"` for the median user. Stratum A converges to `confidence: "exact"` after 2–3 runs.
-
-When a new GW finishes, the `last_checked_gw === currentGw` skip releases — over the next ~75 min (5k managers/run × 4 runs/hour) the entire sample gets re-processed and each manager's new-GW picks land in `manager_picks`.
-
-### Inspecting the sample
-
-```sql
--- How big is each stratum (active only)?
-SELECT stratum, COUNT(*) AS active
-FROM manager_summary
-WHERE rejected_reason IS NULL
-GROUP BY stratum;
-
--- Reject reasons distribution
-SELECT rejected_reason, COUNT(*)
-FROM manager_summary
-GROUP BY rejected_reason;
-
--- Total probes per stratum (denominator the rank calc uses)
-SELECT stratum, COUNT(*) AS total_probes
-FROM manager_summary
-GROUP BY stratum;
-
--- Picks coverage per stratum (how far along is the picks backfill?)
-SELECT ms.stratum, COUNT(DISTINCT ms.entry_id) AS managers,
-       COUNT(mp.entry_id) AS picks_rows
-FROM manager_summary ms
-LEFT JOIN manager_picks mp ON mp.entry_id = ms.entry_id
-GROUP BY ms.stratum;
-```
+The manager collector starts with a bounded live roster of up to 2,000 managers
+and expands to the full sample after FPL checks the gameweek. See the
+[collector guide](docs/populate-managers.md) for cron and disk guard behavior
+and the [analytics rollout guide](docs/analytics-rollout.md) for calculation,
+retention and release checks.
 
 ---
 
 ## Manager comparison (sample averages + top 10k)
 
-`/api/manager/:id/comparison?start=X&end=Y` returns the user's stats next to two reference columns: the overall sample average (active managers across all strata) and the **top 10k** average (stratum 1 only — full census, so a direct measurement, not extrapolated).
+When the required publications are available, the worker adds comparison,
+team impact, transfers and captaincy to the same analysis response.
+Comparison includes points, captaincy, transfer, bench and chip metrics
+alongside available overall and Top 10k benchmarks. Missing cohort coverage
+leaves the corresponding value unavailable. See the
+[metric definitions and coverage rules](docs/analytics-rollout.md#definitions-and-accuracy).
 
-### Stats returned
-
-| Stat                                     | User-side source                                                     | Sample / top-10k source                                                                       |
-| ---------------------------------------- | -------------------------------------------------------------------- | --------------------------------------------------------------------------------------------- |
-| **Total points**                         | sum of `netPointsForEvent(ev)` over range                            | `AVG(SUM(mh.points))` per manager in stratum                                                  |
-| **Avg GW score**                         | range total ÷ GWs in range                                           | `AVG(AVG(mh.points))` per manager — mean of per-manager means                                 |
-| **Captain bonus**                        | per-GW picks fetch from FPL × captain GW points × `(multiplier − 1)` | `manager_picks ⨝ history` join, sum per manager, average across stratum                       |
-| **Most captained**                       | mode of captain elements across the range                            | mode of `mp.captain_element` across the stratum sample                                        |
-| **Transfers made**                       | sum of `event_transfers` from FPL history                            | `AVG(SUM(mh.event_transfers))` per manager                                                    |
-| **Wildcards / Free hits / Bench boosts** | did the user play it in range? (0 / 1)                               | overall avg falls back to `events.chip_plays` rates; top-10k uses `manager_picks.active_chip` |
-| **Hits taken**                           | sum of `floor(event_transfers_cost / 4)`                             | `AVG(SUM(event_transfers_cost) / 4)` per manager                                              |
-| **Points benched**                       | sum of `points_on_bench`                                             | `AVG(SUM(points_on_bench))` per manager                                                       |
-
-### Captain stats (user-side)
-
-Per query, we fetch `/entry/{id}/event/{gw}/picks/` for each GW in the requested range. To stay under the frontend's 8s timeout we batch in groups of 6 with a 60ms inter-batch delay (38 GWs ≈ 1.5–2 s of API time). Each successful payload yields the captain element + multiplier. The captain's GW points come from our local `history` table (sums all rows for the round in case of a double-GW), and we tally the captain element across the range to surface "most captained" as a player name.
-
-If a single GW's picks call fails, we skip it — the bonus is undercounted by that GW only. The whole endpoint stays reliable because we don't await every call sequentially.
-
-### Captain stats (sample / top-10k)
-
-A single SQL query per stratum scope, with a `LEFT JOIN LATERAL` to sum the captain's GW points from `history`:
-
-```sql
-SELECT AVG(t.bonus_per_manager)::float, COUNT(*)::int
-FROM (
-  SELECT mp.entry_id,
-    SUM(
-      COALESCE(gw_pts.pts, 0)
-      * GREATEST(COALESCE(mp.captain_multiplier, 1) - 1, 0)
-    )::float AS bonus_per_manager
-  FROM manager_picks mp
-  JOIN manager_summary ms ON ms.entry_id = mp.entry_id
-  LEFT JOIN LATERAL (
-    SELECT SUM(h.total_points)::int AS pts
-    FROM history h
-    WHERE h.footballer_id = mp.captain_element AND h.round = mp.gw
-  ) gw_pts ON TRUE
-  WHERE mp.gw BETWEEN $1 AND $2
-    AND ms.rejected_reason IS NULL
-    [AND ms.stratum = 1 for top-10k]
-  GROUP BY mp.entry_id
-) t
-```
-
-`GREATEST(multiplier − 1, 0)` zeros out the contribution when the captain ended up benched (`multiplier = 0`).
-
-### Coverage gating
-
-For columns built on per-manager `manager_history` fields (hits, bench, transfers), we only surface the average if **at least 50% of the sample has non-null data** for that field. Backfills can leave this partially populated for a few hours; `notes.hits_average_partial` / `bench_average_partial` / `captain_average_partial` flags let the UI render an `≈` prefix instead of a misleadingly precise number.
-
-### Why top-10k is "current top 10k", not "top 10k after GW X"
-
-Reconstructing per-GW historical leaderboards for 10k+ managers is impractical without storing ranks per GW. We use the _currently_ top-10k cohort as the reference, which is — empirically — close to "best-of-season" for medium ranges and skews slightly toward "best-late-season" for short early ranges. For the comparison-table use case (i.e. "how do I stack up against the elite right now") this is the right framing.
+Detailed calculations run in the background and reuse gameweek publications.
+Saved range results remain available during a refresh. Maintenance targets
+the latest 20 ranges per manager and up to 5,000 saved range results across
+managers, with a grace period. The gameweek slider supports arbitrary ranges
+without pre-generating a result for every selection.
 
 ---
 
@@ -958,7 +804,7 @@ The FPL API is occasionally flaky during gameweeks. Re-run `npm run populate`. T
 ## Known issues
 
 1. **No automated data refresh inside the Node process** — relies on system cron in production.
-2. **Manager rank precision degrades with overall rank** — top 10k is exact (full census). Stratum 2 (10k–100k) is sampled 1-in-5 and contributes near-direct measurement. Stratum 3 (100k–`MAX(events.ranked_count)`) extrapolates ~1000–2500× per probe and so carries the bulk of the variance; expect ±5–10% on the final number while the sample is fresh.
-3. **Manager rank ingestion is unverified at scale on the production IP** — the FPL API has no published rate limit; the governor handles 429/503 gracefully but a sustained ban would require routing ingestion through a separate egress.
+2. **Arbitrary-range ranks are estimates.** Precision varies by gameweek coverage and rank band. The [rollout guide](docs/analytics-rollout.md#definitions-and-accuracy) describes the calibration limits.
+3. **Benchmark freshness depends on FPL and available disk.** Production pauses collection and benchmark builds below 4 GiB free. Personal results continue as long as the service can read saved results or fetch and persist FPL history.
 4. **Picks backfill is heavy** — ~9 hours for a fully-sampled production DB. Can't be parallelised across processes (single lockfile). Kicking off with `nohup` and tailing the log is the recommended pattern.
 5. **`stratum` on `manager_summary` is whatever it was at last classification** — a manager who climbed from stratum 3 to stratum 2 since their last cron pass still appears under stratum 3 in queries until re-encountered. Small drift; not corrected because comparison/rank queries treat strata as roughly-equal-density buckets.

@@ -139,7 +139,7 @@ export const buildBenchmark = async (
         SELECT mp.entry_id,mp.sample_stratum,mp.sample_page,row_number() OVER (PARTITION BY mp.sample_stratum ORDER BY md5(mp.entry_id::text || ${season} || ${gw}::text)) AS n
         FROM manager_picks mp WHERE mp.gw=${gw} AND mp.sampled_at_gw=${gw} AND mp.sample_stratum BETWEEN 1 AND 3
       ) SELECT s.entry_id,s.sample_stratum,s.sample_page,ms.has_transfer_history,ms.has_chip_history FROM sample s JOIN manager_summary ms USING(entry_id)
-      WHERE s.n <= CASE s.sample_stratum WHEN 1 THEN 10000 WHEN 2 THEN 10000 ELSE 20000 END
+      WHERE s.n <= (CASE s.sample_stratum WHEN 3 THEN 2 ELSE 1 END) * ${event.finished && event.data_checked ? 10000 : 500}
     `;
       if (roster.length === 0)
         throw new AnalyticsError(
@@ -175,10 +175,20 @@ export const buildBenchmark = async (
               select: { entry_id: true, gw: true, captain_element: true },
             }),
           ),
-          batched((batch) =>
-            tx.manager_transfers.findMany({
-              where: { entry_id: { in: batch }, gw: { lte: gw } },
-            }),
+          batched(
+            (batch) =>
+              tx.$queryRaw<
+                Array<{
+                  entry_id: number;
+                  gw: number;
+                  in_element: number;
+                  out_element: number;
+                }>
+              >`
+              SELECT t.entry_id,t.gw,t.in_element,t.out_element FROM manager_transfers t
+              WHERE t.entry_id=ANY(${batch}::int[]) AND t.gw<=${gw}
+              AND NOT EXISTS(SELECT 1 FROM analytics_manager_sources s
+                WHERE s.season=${season} AND s.entry_id=t.entry_id AND s.kind='transfers')`,
           ),
           tx.$queryRaw<
             Array<{ entry_id: number; payload: unknown }>
@@ -415,5 +425,10 @@ export const buildBenchmark = async (
     previous[0].finalized === snapshot.finalized
   )
     return previous[0].id;
-  return publishBenchmark(snapshot, source, job, prior?.id);
+  return publishBenchmark(
+    snapshot,
+    snapshot.finalized ? source : undefined,
+    job,
+    prior?.id,
+  );
 };

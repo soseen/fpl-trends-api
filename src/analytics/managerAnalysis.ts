@@ -5,10 +5,11 @@ import { getManagerComparison } from "../managers/getManagerComparison.js";
 import { getTeamImpact } from "../managers/getTeamImpact.js";
 import { getManagerTransfers } from "../managers/getManagerTransfers.js";
 import { getCaptainImpact } from "../managers/getCaptainImpact.js";
+import { rankedCountForGw } from "../managers/rangeStats.js";
 import { prisma } from "../database/client.js";
 import {
+  assertJobLease,
   loadBenchmarks,
-  enqueue,
   withBenchmarks,
   seasonState,
   type Job,
@@ -16,14 +17,18 @@ import {
 import { errorInfo, AnalyticsError } from "./errors.js";
 import {
   ReadyAnalysisSchema,
-  ManagerSummarySchema,
-  ManagerTrajectorySchema,
   ManagerRangeRankSchema,
   ManagerComparisonSchema,
   TeamImpactSchema,
   ManagerTransfersSchema,
   CaptainImpactSchema,
+  type ReadyAnalysis,
 } from "./contracts.generated.js";
+import {
+  managerProfileSchema,
+  personalAnalysis,
+  type ManagerProfile,
+} from "./personalAnalysis.js";
 
 const section = async <T>(
   loader: () => Promise<T>,
@@ -43,6 +48,7 @@ const section = async <T>(
     return { status: "error" as const, error: info };
   }
 };
+
 const completePicks = <T extends { notes: { incomplete_picks: boolean } }>(
   value: T,
 ): T => {
@@ -53,183 +59,229 @@ const completePicks = <T extends { notes: { incomplete_picks: boolean } }>(
     );
   return value;
 };
-export const prepareManager = async (job: Job): Promise<void> => {
+
+const fetchProfile = async (entry: number): Promise<ManagerProfile> => {
+  const [summary, trajectory] = await Promise.all([
+    getManagerSummary(entry),
+    getManagerTrajectory(entry),
+  ]);
+  if (summary.entry_id !== entry)
+    throw new AnalyticsError(
+      "identity_mismatch",
+      "FPL returned a different manager.",
+      false,
+    );
+  return managerProfileSchema.parse({ summary, trajectory });
+};
+
+const managerEntry = (job: Job): number => {
   if (job.entry_id === null)
     throw new AnalyticsError(
       "invalid_job",
       "Manager job has no entry ID.",
       false,
     );
-  const context = await loadBenchmarks(1, job.end_gw);
+  return job.entry_id;
+};
+
+export const prepareManagerProfile = async (job: Job): Promise<void> => {
+  const entry = managerEntry(job);
+  const state = await seasonState({ allowBulkRefresh: true });
+  if (state.season !== job.season)
+    throw new AnalyticsError("season_changed", "The season changed.", false);
+
+  const profile = await withBenchmarks(
+    { ...state, revision: "", snapshots: new Map() },
+    () => fetchProfile(entry),
+  );
+  await prisma.$transaction(async (tx) => {
+    await assertJobLease(tx, job);
+    await tx.$executeRaw`INSERT INTO analytics_manager_profiles(season,entry_id,payload)
+      VALUES (${job.season},${entry},${JSON.stringify(profile)}::jsonb)
+      ON CONFLICT(season,entry_id) DO UPDATE SET payload=excluded.payload,generated_at=now()`;
+  });
+};
+
+const saveResult = async (
+  job: Job,
+  result: ReadyAnalysis,
+  expiresInSeconds: number,
+  checkpoint = false,
+): Promise<void> => {
+  const payload = JSON.stringify(ReadyAnalysisSchema.parse(result));
+  await prisma.$transaction(async (tx) => {
+    await assertJobLease(tx, job);
+    await tx.$executeRaw`INSERT INTO analytics_manager_results(season,entry_id,start_gw,end_gw,revision,payload,expires_at)
+      VALUES (${result.season},${result.entryId},${result.startGw},${result.endGw},${result.revision},${payload}::jsonb,now()+${expiresInSeconds}*interval '1 second')
+      ON CONFLICT(season,entry_id,start_gw,end_gw) DO UPDATE SET revision=excluded.revision,
+        payload=excluded.payload,created_at=now(),expires_at=excluded.expires_at
+      WHERE NOT ${checkpoint}`;
+  });
+};
+
+export const prepareManager = async (job: Job): Promise<void> => {
+  const entry = managerEntry(job);
+  const start = job.start_gw,
+    end = job.end_gw;
+  const context = await loadBenchmarks(start, end);
   if (context.season !== job.season)
     throw new AnalyticsError("season_changed", "The season changed.", false);
-  const missing = Array.from({ length: job.end_gw }, (_, i) => i + 1).filter(
-    (gw) => !context.snapshots.has(gw),
-  );
-  for (const gw of missing)
-    await enqueue({
-      key: `benchmark:${job.season}:${gw}`,
-      kind: "benchmark",
-      season: job.season,
-      start: gw,
-      end: gw,
-    });
-  if (missing.length)
-    throw new AnalyticsError(
-      "benchmark_unavailable",
-      "Shared gameweek benchmarks are being prepared.",
-    );
-  const entry = job.entry_id,
-    start = job.start_gw,
-    end = job.end_gw;
-  const before = await seasonState();
+  if (!context.snapshots.has(end)) return;
+
+  const hasEveryWeek = context.snapshots.size === end - start + 1;
   const result = await withBenchmarks(context, async () => {
-    // Validate identity before allowing seven sections to issue upstream work.
-    const summary = ManagerSummarySchema.parse(await getManagerSummary(entry));
-    if (summary.entry_id !== entry)
-      throw new AnalyticsError(
-        "identity_mismatch",
-        "FPL returned a different manager.",
-      );
-    const [
-      trajectory,
-      rangeRank,
-      comparison,
-      teamImpact,
-      transfers,
-      captainImpact,
-    ] = await Promise.all([
-      section(
-        () => getManagerTrajectory(entry),
-        (value) => ManagerTrajectorySchema.parse(value),
-      ),
-      section(
-        () => getRangeRank(entry, start, end),
-        (value) => ManagerRangeRankSchema.parse(value),
-      ),
-      section(
-        () => getManagerComparison(entry, start, end),
-        (value) => ManagerComparisonSchema.parse(value),
-      ),
-      section(
-        async () => completePicks(await getTeamImpact(entry, start, end)),
-        (value) => TeamImpactSchema.parse(value),
-      ),
-      section(
-        async () => {
-          const transfers = completePicks(
-            await getManagerTransfers(entry, start, end),
-          );
-          if (transfers.incomplete)
-            throw new AnalyticsError(
-              "incomplete_transfers",
-              "Transfer history could not be refreshed.",
-            );
-          return transfers;
+    const [profile, population, previous] = await Promise.all([
+      fetchProfile(entry),
+      rankedCountForGw(end),
+      prisma.analytics_manager_results.findUnique({
+        where: {
+          season_entry_id_start_gw_end_gw: {
+            season: job.season,
+            entry_id: entry,
+            start_gw: start,
+            end_gw: end,
+          },
         },
-        (value) => ManagerTransfersSchema.parse(value),
-      ),
-      section(
-        async () => completePicks(await getCaptainImpact(entry, start, end)),
-        (value) => CaptainImpactSchema.parse(value),
-      ),
+        select: { payload: true },
+      }),
     ]);
-    return ReadyAnalysisSchema.parse({
-      state: "ready",
-      season: job.season,
-      entryId: entry,
-      startGw: start,
-      endGw: end,
-      revision: context.revision,
-      generatedAt: new Date().toISOString(),
-      stale: false,
-      sectionGeneratedAt: {},
-      sectionErrors: {},
-      sections: {
-        summary: { status: "ready", data: summary },
-        trajectory,
-        rangeRank,
-        comparison,
+    const prior = ReadyAnalysisSchema.safeParse(previous?.payload);
+    const generatedAt = new Date().toISOString();
+    const analysis = personalAnalysis(
+      profile,
+      {
+        season: job.season,
+        start,
+        end,
+        population,
+        revision: context.revision,
+      },
+      generatedAt,
+      hasEveryWeek
+        ? "Preparing detailed analysis."
+        : "Waiting for gameweek benchmarks.",
+    );
+
+    if (analysis.sections.rangeRank.status === "ready") {
+      const personal = analysis.sections.rangeRank.data;
+      const rank = await section(
+        () => getRangeRank(personal),
+        (value) => ManagerRangeRankSchema.parse(value),
+      );
+      if (rank.status === "ready") analysis.sections.rangeRank = rank;
+      else analysis.sectionErrors["rangeRank"] = rank.error;
+    }
+
+    // A cold request can display its sampled rank while squad/transfer inputs
+    // are still loading. Preserve a previous full bundle during refresh.
+    if (!prior.success && hasEveryWeek) {
+      await saveResult(job, { ...analysis, retryAfter: 2 }, 20, true);
+    }
+
+    const comparison = section(
+      () => getManagerComparison(entry, start, end),
+      (value) => ManagerComparisonSchema.parse(value),
+    );
+    if (hasEveryWeek) {
+      const [teamImpact, transfers, captainImpact] = await Promise.all([
+        section(
+          async () => completePicks(await getTeamImpact(entry, start, end)),
+          (value) => TeamImpactSchema.parse(value),
+        ),
+        section(
+          async () => {
+            const value = completePicks(
+              await getManagerTransfers(entry, start, end),
+            );
+            if (value.incomplete)
+              throw new AnalyticsError(
+                "incomplete_transfers",
+                "Transfer history could not be refreshed.",
+              );
+            return value;
+          },
+          (value) => ManagerTransfersSchema.parse(value),
+        ),
+        section(
+          async () => completePicks(await getCaptainImpact(entry, start, end)),
+          (value) => CaptainImpactSchema.parse(value),
+        ),
+      ]);
+      Object.assign(analysis.sections, {
         teamImpact,
         transfers,
         captainImpact,
-      },
+      });
+    }
+    if (!hasEveryWeek || !context.snapshots.get(end)?.finalized)
+      analysis.retryAfter = 20;
+    analysis.sections.comparison = await comparison;
+
+    const checked = await prisma.events.count({
+      where: { id: { gte: start, lte: end }, data_checked: true },
     });
-  });
-  const checked = await prisma.events.count({
-    where: { id: { gte: start, lte: end }, data_checked: true },
-  });
-  if (
-    checked === end - start + 1 &&
-    result.sections.teamImpact.status === "ready" &&
-    !result.sections.teamImpact.data.notes.incomplete_picks &&
-    result.sections.trajectory.status === "ready"
-  ) {
-    const trajectory = result.sections.trajectory.data.gws.filter(
-      (g) => g.gw >= start && g.gw <= end,
-    );
-    const scored =
-      result.sections.teamImpact.data.players.reduce(
-        (sum, p) => sum + p.points_for_user,
-        0,
-      ) - trajectory.reduce((sum, g) => sum + g.event_transfers_cost, 0);
-    if (scored !== result.sections.teamImpact.data.totals.user_range_points)
-      result.sections.teamImpact = {
-        status: "error",
-        error: {
-          code: "score_reconciliation_failed",
-          message:
-            "The finalized squad and official points do not reconcile yet.",
-          retryable: true,
-        },
-      };
-  }
-  const previous = await prisma.$queryRaw<
-    Array<{ payload: unknown }>
-  >`SELECT payload FROM analytics_manager_results WHERE season=${job.season} AND entry_id=${entry} AND start_gw=${start} AND end_gw=${end}`;
-  const old = ReadyAnalysisSchema.safeParse(previous[0]?.payload);
-  for (const key of [
-    "summary",
-    "trajectory",
-    "rangeRank",
-    "comparison",
-    "teamImpact",
-    "transfers",
-    "captainImpact",
-  ] as const) {
-    const value = result.sections[key];
-    result.sectionGeneratedAt[key] = result.generatedAt;
-    if (value.status === "error") {
-      result.sectionErrors[key] = value.error;
-      const saved = old.success ? old.data.sections[key] : undefined;
-      if (saved?.status === "ready") {
-        // Every key is validated by ReadyAnalysisSchema again below.
-        Object.assign(result.sections, { [key]: saved });
-        result.sectionGeneratedAt[key] = old.success
-          ? (old.data.sectionGeneratedAt[key] ?? old.data.generatedAt)
-          : result.generatedAt;
+    if (
+      checked === end - start + 1 &&
+      analysis.sections.teamImpact.status === "ready"
+    ) {
+      const hitCost = profile.trajectory.gws
+        .filter((gameweek) => gameweek.gw >= start && gameweek.gw <= end)
+        .reduce((sum, gameweek) => sum + gameweek.event_transfers_cost, 0);
+      const teamImpact = analysis.sections.teamImpact.data;
+      const scored =
+        teamImpact.players.reduce(
+          (sum, player) => sum + player.points_for_user,
+          0,
+        ) - hitCost;
+      if (scored !== teamImpact.totals.user_range_points)
+        analysis.sections.teamImpact = {
+          status: "error",
+          error: {
+            code: "score_reconciliation_failed",
+            message:
+              "The finalized squad and official points do not reconcile yet.",
+            retryable: true,
+          },
+        };
+    }
+
+    for (const key of [
+      "comparison",
+      "teamImpact",
+      "transfers",
+      "captainImpact",
+    ] as const) {
+      const value = analysis.sections[key];
+      if (value.status === "ready")
+        analysis.sectionGeneratedAt[key] = generatedAt;
+      if (value.status === "error") analysis.sectionErrors[key] = value.error;
+      if (value.status !== "ready" && prior.success) {
+        const saved = prior.data.sections[key];
+        if (saved.status === "ready") {
+          Object.assign(analysis.sections, { [key]: saved });
+          analysis.sectionGeneratedAt[key] =
+            prior.data.sectionGeneratedAt[key] ?? prior.data.generatedAt;
+        }
       }
     }
-  }
-  ReadyAnalysisSchema.parse(result);
-  if ((await seasonState()).bulkRevision !== before.bulkRevision)
+    return analysis;
+  });
+  const state = await seasonState();
+  if (
+    state.season !== job.season ||
+    state.bulkRevision !== context.bulkRevision
+  )
     throw new AnalyticsError(
       "bulk_refresh_in_progress",
       "Player data changed while analysis was preparing; it will be retried.",
     );
-  const partial = Object.keys(result.sectionErrors).length > 0;
-  await prisma.$transaction(async (tx) => {
-    const lease = await tx.$queryRaw<
-      Array<{ id: string }>
-    >`SELECT id FROM analytics_jobs WHERE id=${job.id}::uuid AND lease_token=${job.lease_token}::uuid AND status='running' FOR UPDATE`;
-    if (!lease.length)
-      throw new AnalyticsError(
-        "lease_lost",
-        "This preparation job was superseded.",
-        false,
-      );
-    await tx.$executeRaw`INSERT INTO analytics_manager_results(season,entry_id,start_gw,end_gw,revision,payload,expires_at)
-      VALUES (${job.season},${entry},${start},${end},${result.revision},${JSON.stringify(result)}::jsonb,now()+(${partial ? 30 : 300}*interval '1 second'))
-      ON CONFLICT(season,entry_id,start_gw,end_gw) DO UPDATE SET revision=excluded.revision,payload=excluded.payload,created_at=now(),expires_at=excluded.expires_at`;
-  });
+  await saveResult(
+    job,
+    result,
+    Object.keys(result.sectionErrors).length > 0
+      ? 30
+      : context.snapshots.get(end)?.finalized
+        ? 300
+        : 60,
+  );
 };

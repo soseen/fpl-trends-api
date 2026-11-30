@@ -32,7 +32,8 @@ export const ManagerRangeRankSchema = z.object({
   range_rank: z.union([z.null(), z.number().finite()]),
   range_rank_official: z.union([z.null(), z.number().finite()]),
   ranked_count_at_end: z.union([z.null(), z.number().finite()]),
-  range_total: z.number().finite(),
+  range_total: z.union([z.null(), z.number().finite()]),
+  points_through_gw: z.union([z.null(), z.number().finite()]).optional(),
   overall_rank_before: z.union([z.null(), z.number().finite()]),
   overall_rank_after: z.union([z.null(), z.number().finite()]),
   start_gw: z.number().finite(),
@@ -48,6 +49,7 @@ export const ManagerRangeRankSchema = z.object({
     z.literal("final"),
     z.literal("refreshing"),
     z.literal("stale"),
+    z.literal("unavailable"),
   ]),
   sample_finalized: z.boolean(),
 });
@@ -358,9 +360,9 @@ export const TeamImpactSchema = z.object({
       z.literal("final"),
       z.literal("refreshing"),
       z.literal("stale"),
+      z.literal("unavailable"),
       z.literal("live"),
       z.literal("provisional"),
-      z.literal("unavailable"),
     ]),
     rank_curve_captured_at: z.union([z.null(), z.string()]),
   }),
@@ -563,6 +565,7 @@ const errorSchema = z.object({
 const section = <T extends z.ZodType>(data: T) =>
   z.discriminatedUnion("status", [
     z.object({ status: z.literal("ready"), data }),
+    z.object({ status: z.literal("pending"), message: z.string() }),
     z.object({ status: z.literal("error"), error: errorSchema }),
   ]);
 export const ReadyAnalysisSchema = z.object({
@@ -574,6 +577,8 @@ export const ReadyAnalysisSchema = z.object({
   revision: z.string(),
   generatedAt: z.string().datetime(),
   stale: z.boolean(),
+  provisional: z.boolean().optional(),
+  retryAfter: z.number().positive().optional(),
   sectionGeneratedAt: z.record(z.string(), z.string().datetime()),
   sectionErrors: z.record(z.string(), errorSchema),
   sections: z.object({

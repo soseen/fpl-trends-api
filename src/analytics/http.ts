@@ -6,6 +6,7 @@ import {
   type NextFunction,
 } from "express";
 import { z } from "zod";
+import { rankedPopulationSql } from "../managers/rankedPopulation.js";
 import { readDatabase } from "./readDatabase.js";
 import { errorInfo } from "./errors.js";
 import {
@@ -13,6 +14,7 @@ import {
   type AnalysisResponse,
 } from "./contracts.generated.js";
 import { CALCULATION_VERSION } from "./model.js";
+import { managerProfileSchema, personalAnalysis } from "./personalAnalysis.js";
 
 const rangeSchema = z
   .object({
@@ -21,6 +23,7 @@ const rangeSchema = z
     end: z.coerce.number().int().min(1).max(38),
   })
   .refine((r) => r.start <= r.end);
+
 const router = Router();
 const serve = async (req: Request, res: Response): Promise<void> => {
   const parsed = rangeSchema.safeParse({
@@ -32,17 +35,47 @@ const serve = async (req: Request, res: Response): Promise<void> => {
     res.status(400).json({ error: "Invalid manager ID or gameweek range." });
     return;
   }
-  const { entry, start, end } = parsed.data,
-    db = readDatabase();
-  const state = (
+  const { entry, start, end } = parsed.data;
+  const db = readDatabase();
+  const [state] = (
     await db.query<{
-      season: string;
-      bulk_revision: string;
-      latest_gw: number;
+      season: string | null;
+      bulk_revision: string | null;
+      latest_gw: number | null;
+      population: number | null;
+      provisional: boolean;
+      versions: string[];
+      has_end: boolean;
+      payload: unknown;
+      revision: string | null;
+      fresh: boolean | null;
+      profile: unknown;
+      profile_at: Date | null;
+      profile_fresh: boolean | null;
     }>(
-      `SELECT (SELECT value FROM app_metadata WHERE key='current_season') AS season,(SELECT value FROM app_metadata WHERE key='bulk_data_refresh_version') AS bulk_revision,(SELECT MAX(id) FROM events) AS latest_gw`,
+      `WITH current AS (
+         SELECT (SELECT value FROM app_metadata WHERE key='current_season') AS season,
+                (SELECT value FROM app_metadata WHERE key='bulk_data_refresh_version') AS bulk_revision
+       )
+       SELECT c.*, (SELECT MAX(id) FROM events) AS latest_gw,
+         ${rankedPopulationSql("e")} AS population, v.versions, v.has_end,
+         EXISTS(SELECT 1 FROM events WHERE id BETWEEN $2 AND $3 AND NOT data_checked) AS provisional,
+         r.payload, r.revision, r.expires_at>now() AS fresh,
+         p.payload AS profile, p.generated_at AS profile_at,
+         p.generated_at >= to_timestamp(e.deadline_time_epoch) AND
+         p.generated_at>now()-(CASE WHEN e.data_checked THEN interval '5 minutes' ELSE interval '1 minute' END) AS profile_fresh
+       FROM current c
+       LEFT JOIN events e ON e.id=$3
+       LEFT JOIN analytics_manager_results r ON r.season=c.season AND r.entry_id=$1 AND r.start_gw=$2 AND r.end_gw=$3
+       LEFT JOIN analytics_manager_profiles p ON r.payload IS NULL AND p.season=c.season AND p.entry_id=$1
+       CROSS JOIN LATERAL (
+         SELECT ARRAY_AGG(b.id::text ORDER BY p.gw) AS versions, COALESCE(MAX(p.gw)=$3,false) AS has_end
+         FROM analytics_publications p JOIN analytics_benchmarks b ON b.id=p.benchmark_id
+         WHERE p.season=c.season AND p.gw BETWEEN $2 AND $3 AND b.calculation_version=$4
+       ) v`,
+      [entry, start, end, CALCULATION_VERSION],
     )
-  ).rows[0];
+  ).rows;
   if (!state?.season) {
     res.status(503).json({
       state: "failed",
@@ -54,130 +87,162 @@ const serve = async (req: Request, res: Response): Promise<void> => {
     } satisfies AnalysisResponse);
     return;
   }
-  if (end > state.latest_gw) {
+  if (end > (state.latest_gw ?? 0)) {
     res
       .status(400)
       .json({ error: "The selected range includes an unplayed gameweek." });
     return;
   }
-  const versions = (
-    await db.query<{ id: string }>(
-      `SELECT b.id FROM analytics_publications p JOIN analytics_benchmarks b ON b.id=p.benchmark_id WHERE p.season=$1 AND p.gw BETWEEN 1 AND $2 AND b.calculation_version=$3 ORDER BY p.gw`,
-      [state.season, end, CALCULATION_VERSION],
-    )
-  ).rows;
+
   const revision = createHash("sha256")
     .update(
-      `${CALCULATION_VERSION}:${state.season}:${state.bulk_revision ?? "unknown"}:${versions.map((v) => v.id).join(":")}`,
+      `${CALCULATION_VERSION}:${state.season}:${state.bulk_revision ?? "unknown"}:${(state.versions ?? []).join(":")}`,
     )
     .digest("hex");
-  const key = `manager:${state.season}:${entry}:${start}:${end}:${revision}`;
-  const row = (
-    await db.query<{ payload: unknown; revision: string; fresh: boolean }>(
-      `SELECT payload,revision,expires_at>now() AS fresh FROM analytics_manager_results WHERE season=$1 AND entry_id=$2 AND start_gw=$3 AND end_gw=$4`,
-      [state.season, entry, start, end],
-    )
-  ).rows[0];
-  const ready = row ? ReadyAnalysisSchema.parse(row.payload) : null;
-  const stale =
-    !row?.fresh || row.revision !== revision || req.query["refresh"] === "true";
+  const saved = state.payload ? ReadyAnalysisSchema.parse(state.payload) : null;
+  if (saved) saved.provisional = state.provisional;
+  const refresh = req.query["refresh"] === "true";
   res.setHeader("Cache-Control", "no-store");
-  if (stale || req.query["refresh"] === "true") {
-    try {
-      await db.query(
-        `INSERT INTO analytics_jobs(id,key,kind,season,entry_id,start_gw,end_gw) SELECT $1::uuid,$2::text,'manager',$3::text,$4::int,$5::int,$6::int
-    WHERE NOT EXISTS(SELECT 1 FROM analytics_jobs WHERE status IN ('queued','running') OFFSET 1999 LIMIT 1)
-    AND (SELECT COUNT(*) FROM analytics_jobs WHERE season=$3::text AND entry_id=$4::int AND status IN ('queued','running'))<3
-    ON CONFLICT(key) DO UPDATE SET status='queued',attempts=0,error_code=null,error_message=null,available_at=now(),updated_at=now()
-    WHERE analytics_jobs.status IN ('succeeded','failed') AND analytics_jobs.available_at<=now()`,
-        [randomUUID(), key, state.season, entry, start, end],
-      );
-    } catch (error) {
-      if (!ready) throw error;
-      const info = errorInfo(error);
-      console.error(
-        JSON.stringify({ event: "analytics_refresh_enqueue_failed", ...info }),
-      );
-      res.status(200).json({
-        ...ready,
-        stale: true,
-        sectionErrors: { ...ready.sectionErrors, refresh: info },
-      } satisfies AnalysisResponse);
-      return;
-    }
+  if (saved && state.fresh && state.revision === revision && !refresh) {
+    res.status(200).json(saved);
+    return;
   }
-  const job = (
-    await db.query<{
-      status: string;
-      error_code: string | null;
-      error_message: string | null;
-      stalled: boolean;
-    }>(
-      `SELECT status,error_code,error_message,(status='queued' AND updated_at<now()-interval '3 minutes') OR (status='running' AND heartbeat_at<now()-interval '90 seconds') AS stalled FROM analytics_jobs WHERE key=$1`,
-      [key],
-    )
-  ).rows[0];
-  if (ready) {
-    const refreshError =
-      job?.stalled || job?.status === "failed" || (stale && !job);
+
+  const profile = state.profile_at
+    ? managerProfileSchema.safeParse(state.profile)
+    : null;
+  const ready =
+    saved ??
+    (state.profile_at && profile?.success
+      ? personalAnalysis(
+          profile.data,
+          {
+            season: state.season,
+            start,
+            end,
+            population: state.population,
+            revision,
+          },
+          state.profile_at.toISOString(),
+          state.has_end
+            ? "Preparing detailed analysis."
+            : "Collecting gameweek benchmarks.",
+        )
+      : null);
+  if (ready) ready.provisional = state.provisional;
+  const kind =
+    !saved && (!ready || !state.profile_fresh || refresh)
+      ? "profile"
+      : state.has_end
+        ? "manager"
+        : null;
+  if (kind === null) {
+    res
+      .status(200)
+      .json({ ...ready, ...(saved ? { stale: true } : {}), retryAfter: 20 });
+    return;
+  }
+
+  const key =
+    kind === "profile"
+      ? `profile:${state.season}:${entry}`
+      : `manager:${state.season}:${entry}:${start}:${end}`;
+  const readJob = async () =>
+    (
+      await db.query<{
+        status: string;
+        error_code: string | null;
+        error_message: string | null;
+        retry_due: boolean;
+        stalled: boolean;
+      }>(
+        `SELECT status,error_code,error_message,available_at<=now() AS retry_due,
+           (status='queued' AND available_at<now()-interval '3 minutes')
+           OR (status='running' AND lease_until<now()) AS stalled
+         FROM analytics_jobs WHERE key=$1`,
+        [key],
+      )
+    ).rows[0];
+
+  let job;
+  try {
+    job = await readJob();
+    if (
+      !job ||
+      job.status === "succeeded" ||
+      (job.status === "failed" &&
+        job.retry_due &&
+        (job.error_code !== "manager_not_found" || refresh))
+    ) {
+      await db.query(
+        `INSERT INTO analytics_jobs(id,key,kind,season,entry_id,start_gw,end_gw)
+         SELECT $1::uuid,$2::text,$3::text,$4::text,$5::int,$6::int,$7::int
+         WHERE NOT EXISTS(SELECT 1 FROM analytics_jobs WHERE status IN ('queued','running') OFFSET 1999 LIMIT 1)
+           AND ($3='profile' OR (SELECT COUNT(*) FROM analytics_jobs WHERE season=$4 AND entry_id=$5 AND kind='manager' AND status IN ('queued','running'))<3)
+         ON CONFLICT(key) DO UPDATE
+           SET status='queued',attempts=0,error_code=null,error_message=null,available_at=now(),updated_at=now()
+         WHERE analytics_jobs.status IN ('succeeded','failed') AND analytics_jobs.available_at<=now()`,
+        [randomUUID(), key, kind, state.season, entry, start, end],
+      );
+      job = await readJob();
+    }
+  } catch (error) {
+    if (!ready) throw error;
+    const info = errorInfo(error);
+    console.error(
+      JSON.stringify({ event: "analytics_refresh_enqueue_failed", ...info }),
+    );
     res.status(200).json({
       ...ready,
-      sectionErrors: refreshError
-        ? {
-            ...ready.sectionErrors,
-            refresh: {
-              code: job?.error_code ?? "refresh_delayed",
-              message:
-                job?.error_message ??
-                "The refresh is delayed. Saved results are still available.",
-              retryable: true,
-            },
-          }
-        : ready.sectionErrors,
-      stale: stale || job?.status === "queued" || job?.status === "running",
+      stale: true,
+      retryAfter: 30,
+      sectionErrors: { ...ready.sectionErrors, refresh: info },
     } satisfies AnalysisResponse);
     return;
   }
-  if (!job) {
-    res.status(503).json({
+
+  const stalled = !job || job.stalled;
+  const failed = job?.status === "failed";
+  if (ready) {
+    res.status(200).json({
+      ...ready,
+      stale: Boolean(saved || kind === "profile"),
+      retryAfter: stalled || failed ? 30 : 2,
+      sectionErrors:
+        stalled || failed
+          ? {
+              ...ready.sectionErrors,
+              refresh: {
+                code: job?.error_code ?? "refresh_delayed",
+                message:
+                  job?.error_message ??
+                  "The refresh is delayed. Saved results are still available.",
+                retryable: true,
+              },
+            }
+          : ready.sectionErrors,
+    } satisfies AnalysisResponse);
+    return;
+  }
+  if (stalled || failed) {
+    const invalid = job?.error_code === "manager_not_found";
+    res.status(invalid ? 404 : 503).json({
       state: "failed",
       error: {
-        code: "queue_busy",
-        message: "Analysis preparation is busy. Please retry shortly.",
-        retryable: true,
+        code: job?.error_code ?? (job ? "preparation_delayed" : "queue_busy"),
+        message:
+          job?.error_message ??
+          "Analysis preparation is delayed. Please retry shortly.",
+        retryable: !invalid,
       },
     } satisfies AnalysisResponse);
     return;
   }
-  if (job?.stalled) {
-    res.status(503).json({
-      state: "failed",
-      error: {
-        code: "preparation_delayed",
-        message: "Analysis preparation is delayed. Please retry shortly.",
-        retryable: true,
-      },
-    } satisfies AnalysisResponse);
-    return;
-  }
-  if (job?.status === "failed") {
-    res.status(job.error_code === "manager_not_found" ? 404 : 503).json({
-      state: "failed",
-      error: {
-        code: job.error_code ?? "analytics_failed",
-        message: job.error_message ?? "Analytics preparation failed.",
-        retryable: job.error_code !== "manager_not_found",
-      },
-    } satisfies AnalysisResponse);
-    return;
-  }
+
   res.setHeader("Retry-After", "2");
   res.status(202).json({
     state: "preparing",
-    message:
-      versions.length < end
-        ? "Preparing gameweek benchmarks."
-        : "Preparing your manager analysis.",
+    message: "Loading your FPL points and rank history.",
     retryAfter: 2,
     jobStatus: job?.status === "running" ? "running" : "queued",
   } satisfies AnalysisResponse);
