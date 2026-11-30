@@ -110,8 +110,9 @@ results, and publication IDs and enqueue jobs. The worker calls FPL and runs
 population calculations.
 The worker entry point is src/analytics/worker.ts (analytics:worker); production
 PM2 config runs fpl-trends-api and fpl-trends-analytics separately.
-The analytics worker reserves one slot for personal results alongside one slot
-for benchmarks and detailed analysis.
+The analytics worker has a personal results slot, a full benchmark and
+analysis slot, and an independent matchday feed loop. HTTP handlers resolve
+published revisions through analytics_serving_benchmarks.
 
 ## Data And Season Model
 
@@ -187,7 +188,9 @@ benchmarks, compressed replay input, durable jobs and prepared manager results.
 - Working-fact pruning is enabled with strict final-sample/archive guards.
 - The live collector samples up to 2,000 managers and collects the full sample
   after FPL confirms the GW. Collection and benchmark builds require 4 GiB
-  free. Personal results have a separate worker slot.
+  free. The separate matchday loop stores up to one small fallback benchmark
+  per gameweek. It updates scores from the official live feed once a minute
+  and yields to a finalized full publication when available.
 
 ## Known Risks
 

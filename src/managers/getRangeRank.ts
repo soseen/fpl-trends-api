@@ -47,7 +47,12 @@ export const personalRangeRank = (
     throughGw = gw;
   }
   const overallRankAfter = events.get(endGw)?.overall_rank ?? null;
-  const officialRangeRank = startGw === 1 ? overallRankAfter : null;
+  const officialRangeRank =
+    startGw === 1
+      ? overallRankAfter
+      : startGw === endGw
+        ? (events.get(endGw)?.gw_rank ?? null)
+        : null;
   return {
     entry_id: summary.entry_id,
     overall_rank: summary.overall_rank,

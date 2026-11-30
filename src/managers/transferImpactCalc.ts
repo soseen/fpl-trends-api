@@ -1,5 +1,6 @@
 import { prisma } from "../database/client.js";
 import { publishedRange } from "../analytics/store.js";
+import { matchdayPlayers } from "../analytics/matchdayPlayers.js";
 
 // Shared helpers for computing the "transfer net points" metric over a
 // gameweek range. Used by:
@@ -49,6 +50,8 @@ export const fetchHistoryPointsByRound = async (
     const k = roundKey(r.footballer_id, r.round);
     perRound.set(k, (perRound.get(k) ?? 0) + r.total_points);
   }
+  for (const player of matchdayPlayers(minGw, endGw, playerIds))
+    perRound.set(roundKey(player.element, player.gw), player.total_points);
   return perRound;
 };
 

@@ -2,6 +2,7 @@ import { fetchLiveManagerHistory } from "./liveManagerHistory.js";
 import { readExposure, readCaptainRates } from "../analytics/readers.js";
 import { rankedPopulationSql } from "./rankedPopulation.js";
 import { prisma } from "../database/client.js";
+import { matchdayPlayers } from "../analytics/matchdayPlayers.js";
 import { fetchEntrySummary } from "./fetchManager.js";
 import { netPointsForEvent } from "./activityFilter.js";
 import { resolvePicks } from "./resolvePicks.js";
@@ -294,6 +295,8 @@ const fetchPlayerGwStats = async (
       minutes: r.minutes,
     });
   }
+  for (const player of matchdayPlayers(startGw, endGw, playerIds))
+    map.set(`${player.element}:${player.gw}`, player);
   return map;
 };
 
@@ -363,6 +366,14 @@ const fetchAllPlayerGwStats = async (
       bonus: r.bonus,
       minutes: r.minutes,
     });
+  }
+  const wanted = new Set(finishedGws);
+  for (const player of matchdayPlayers(
+    Math.min(...finishedGws),
+    Math.max(...finishedGws),
+  )) {
+    if (wanted.has(player.gw))
+      map.set(`${player.element}:${player.gw}`, player);
   }
   return map;
 };

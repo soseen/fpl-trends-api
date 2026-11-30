@@ -131,6 +131,31 @@ snapshot and new pick markers store freshness metadata. Existing transfer
 rows still support historical fallback. Collection and benchmark builds
 require at least 4 GiB free on the production filesystem.
 
+### Matchday updates
+
+The matchday loop runs inside the analytics worker and has its own schedule.
+It reads FPL's gameweek player feed once per minute while scores are changing.
+Official entry ranks come from FPL's entry summary during live play. Player
+points, captaincy, transfers and impact use the same player-feed revision
+within each prepared analysis.
+
+For custom ranges and comparison, the loop hydrates a seeded draw of at most
+256 managers across three standings bands. The saved squad and history inputs
+are reused as scores change. FPL's substitute eligibility flags guide live
+lineup estimates. After FPL checks the gameweek, the worker refreshes the
+draw's official scores and picks once and drops the reusable roster.
+
+`analytics_matchday_benchmarks` holds one mutable result per season and
+gameweek. The loop skips writes for identical feeds. It writes no population
+facts or replay archives and can serve below the 4 GiB full-collector cutoff.
+Missing comparison inputs, including transfers across the reference groups,
+stay unavailable until there is sufficient coverage.
+
+The `analytics_serving_benchmarks` view selects the matchday estimate until a
+full finalized benchmark is available. The selected generation participates in
+the existing range-cache revision. Readiness reports `matchday_gws` separately
+from full publications and continues to track the full collector's health.
+
 ```mermaid
 flowchart LR
   FPL[Official FPL] --> Collector[Bounded manager collector]
@@ -297,6 +322,18 @@ qualitative level. Run and retain calibration reports on representative
 production snapshots before rollout.
 
 ## Validation and release sequence
+
+### Matchday estimates release
+
+1. Apply `20261130160000_matchday_benchmarks` before starting the API and
+   analytics worker. If configured, update the restricted read role using
+   `ops/postgresql-roles.sql`. The manager response contract is unchanged.
+2. Check liveness and look for `analytics_matchday_published` when the latest
+   gameweek has no finalized benchmark. A new lookup should progress from
+   personal results to comparison and impact with the same range.
+3. Compare a live scoring change with FPL. Verify that the benchmark generation
+   advances for the new player feed and stays stable when the feed is unchanged.
+   Confirm that a full finalized publication takes precedence.
 
 ### Progressive My Trends release
 

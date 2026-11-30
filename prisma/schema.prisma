@@ -692,11 +692,26 @@ model analytics_benchmarks {
 }
 
 model analytics_publications {
+  finalized    Boolean  @default(false)
   season       String   @db.VarChar(10)
   gw           Int
   benchmark_id String   @db.Uuid
   published_at DateTime @default(now()) @db.Timestamptz
   benchmark    analytics_benchmarks @relation(fields: [benchmark_id], references: [id])
+
+  @@id([season, gw])
+}
+
+model analytics_matchday_benchmarks {
+  season              String   @db.VarChar(10)
+  gw                  Int
+  id                  String   @db.Uuid
+  calculation_version Int
+  data_checked        Boolean
+  feed_hash           String
+  payload             Json
+  roster              Json?
+  updated_at          DateTime @default(now()) @db.Timestamptz(6)
 
   @@id([season, gw])
 }

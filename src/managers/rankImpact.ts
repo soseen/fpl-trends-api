@@ -2,6 +2,7 @@ import { fetchLiveManagerHistory } from "./liveManagerHistory.js";
 import { readCaptainRates } from "../analytics/readers.js";
 import { rankedPopulationSql } from "./rankedPopulation.js";
 import { prisma } from "../database/client.js";
+import { matchdayPlayers } from "../analytics/matchdayPlayers.js";
 import type { PlayerHistory } from "../types.js";
 import { netPointsForEvent } from "./activityFilter.js";
 import { fetchEntrySummary } from "./fetchManager.js";
@@ -174,6 +175,8 @@ export const fetchPlayerGwRankStats = async (
       ranked_count: r.ranked_count,
     });
   }
+  for (const player of matchdayPlayers(startGw, endGw, playerIds))
+    map.set(playerGwKey(player.element, player.gw), player);
 
   return map;
 };

@@ -1,4 +1,8 @@
-import { publishedRange, benchmarkFor } from "../analytics/store.js";
+import {
+  publishedRange,
+  benchmarkFor,
+  currentBenchmarks,
+} from "../analytics/store.js";
 import { populationSizes } from "../analytics/model.js";
 import { rankedPopulationSql } from "./rankedPopulation.js";
 import { prisma } from "../database/client.js";
@@ -182,6 +186,7 @@ const LIVE_SNAPSHOT_STALE_AFTER_MS = 45 * 60 * 1000;
 export const overallRankMovementCurve = async (
   endGw: number,
 ): Promise<RankMovementCurve> => {
+  const matchday = currentBenchmarks()?.snapshots.get(endGw)?.matchday;
   const [snapshot, event, population] = await Promise.all([
     prisma.overall_rank_curve_snapshots.findUnique({
       where: { gw: endGw },
@@ -195,6 +200,9 @@ export const overallRankMovementCurve = async (
   ]);
   if (
     snapshot &&
+    (snapshot.is_final ||
+      !matchday ||
+      Date.now() - snapshot.captured_at.getTime() < 180_000) &&
     snapshot.max_rank >=
       Math.floor((population ?? Number.MAX_SAFE_INTEGER) * 0.9)
   ) {
@@ -219,17 +227,19 @@ export const overallRankMovementCurve = async (
       };
     }
   }
-  // Finalized fallback curves are calculated once by the benchmark worker.
-  // Never scan manager facts in an HTTP/manager-render path.
+  // Both publishers attach a curve to their snapshot, so reads never
+  // recalculate it from population facts.
   try {
     const benchmark = await benchmarkFor(endGw);
-    if (benchmark.finalized && benchmark.curve) {
+    if ((benchmark.finalized || benchmark.matchday) && benchmark.curve) {
       const estimator = createRankMovementEstimator(benchmark.curve.points);
       if (estimator)
         return {
           estimator,
-          source: "final_manager_sample",
-          status: "final",
+          source: benchmark.finalized
+            ? "final_manager_sample"
+            : "recent_manager_sample",
+          status: benchmark.finalized ? "final" : "provisional",
           capturedAt: new Date(benchmark.curve.capturedAt),
         };
     }

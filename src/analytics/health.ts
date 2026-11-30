@@ -8,6 +8,7 @@ export const analyticsReadiness = (_req: Request, res: Response): void => {
       season: string | null;
       latest_gw: number;
       published_gws: number;
+      matchday_gws: number;
       worker_age_seconds: number | null;
       failed_jobs: number;
       partial_results: number;
@@ -21,6 +22,7 @@ export const analyticsReadiness = (_req: Request, res: Response): void => {
       SELECT s.*,
        COALESCE((SELECT value='1' FROM app_metadata WHERE key='analytics_bulk_refresh_in_progress'),false) AS bulk_refreshing,
        (SELECT COUNT(*)::int FROM analytics_publications p JOIN analytics_benchmarks b ON b.id=p.benchmark_id WHERE p.season=s.season AND p.gw<=s.latest_gw AND b.calculation_version=$1) AS published_gws,
+       (SELECT COUNT(*)::int FROM analytics_matchday_benchmarks m WHERE m.season=s.season AND m.gw<=s.latest_gw AND m.calculation_version=$1) AS matchday_gws,
        (SELECT EXTRACT(epoch FROM now()-value::timestamptz)::int FROM app_metadata WHERE key='analytics_worker_heartbeat') AS worker_age_seconds,
        (SELECT EXTRACT(epoch FROM now()-value::timestamptz)::int FROM app_metadata WHERE key='analytics_last_collector_success') AS collector_age_seconds,
        COALESCE((SELECT (b.payload->>'finalized')::boolean FROM analytics_publications p JOIN analytics_benchmarks b ON b.id=p.benchmark_id WHERE p.season=s.season AND p.gw=s.latest_gw),false) AS sample_finalized,

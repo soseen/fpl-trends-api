@@ -69,9 +69,9 @@ const serve = async (req: Request, res: Response): Promise<void> => {
        LEFT JOIN analytics_manager_results r ON r.season=c.season AND r.entry_id=$1 AND r.start_gw=$2 AND r.end_gw=$3
        LEFT JOIN analytics_manager_profiles p ON r.payload IS NULL AND p.season=c.season AND p.entry_id=$1
        CROSS JOIN LATERAL (
-         SELECT ARRAY_AGG(b.id::text ORDER BY p.gw) AS versions, COALESCE(MAX(p.gw)=$3,false) AS has_end
-         FROM analytics_publications p JOIN analytics_benchmarks b ON b.id=p.benchmark_id
-         WHERE p.season=c.season AND p.gw BETWEEN $2 AND $3 AND b.calculation_version=$4
+         SELECT ARRAY_AGG(b.id::text ORDER BY b.gw) AS versions, COALESCE(MAX(b.gw)=$3,false) AS has_end
+         FROM analytics_serving_benchmarks b
+         WHERE b.season=c.season AND b.gw BETWEEN $2 AND $3 AND b.calculation_version=$4
        ) v`,
       [entry, start, end, CALCULATION_VERSION],
     )

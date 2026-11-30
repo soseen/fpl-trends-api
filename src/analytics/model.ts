@@ -49,6 +49,24 @@ export const exposureSchema = z.object({
   intendedCaptainRate: number.min(0).max(1),
   effectiveSampleSize: number.positive(),
 });
+export const matchdayPlayerSchema = z.object({
+  element: count.positive(),
+  total_points: z.number().int(),
+  goals: count,
+  assists: count,
+  clean_sheets: count,
+  goals_conceded: count,
+  defensive_contribution: count,
+  saves: count,
+  bonus: count,
+  minutes: count,
+  selected: count,
+  element_type: z.number().int().min(1).max(4).nullable(),
+  can_auto_sub_out: z.boolean().optional(),
+  can_auto_sub_in: z.boolean().optional(),
+});
+export type MatchdayPlayer = z.infer<typeof matchdayPlayerSchema>;
+
 export const benchmarkSchema = z.object({
   version: z.literal(CALCULATION_VERSION),
   season: z.string().regex(/^\d{4}-\d{2}$/),
@@ -71,6 +89,12 @@ export const benchmarkSchema = z.object({
     })
     .nullable(),
   exposures: z.array(exposureSchema),
+  matchday: z
+    .object({
+      checked: z.boolean(),
+      players: z.array(matchdayPlayerSchema).max(2000),
+    })
+    .optional(),
   ranges: z.array(
     z.object({
       startGw: z.number().int().min(1).max(38),

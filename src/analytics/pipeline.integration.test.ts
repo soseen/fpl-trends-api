@@ -94,15 +94,69 @@ void test(
       ),
     );
     url.searchParams.set("schema", schema);
+    await admin.query(
+      await fs.readFile(
+        new URL(
+          "../../prisma/migrations/20261130160000_matchday_benchmarks/migration.sql",
+          import.meta.url,
+        ),
+        "utf8",
+      ),
+    );
     url.searchParams.set("options", `-c search_path=${schema}`);
     process.env["DATABASE_URL"] = url.toString();
     process.env["ANALYTICS_READ_DATABASE_URL"] = url.toString();
     let transferUnavailable = false;
     let followupFailureEntry = 0;
     let followupRequests = 0;
+    let liveExtra = 0;
+    let matchdaySquadReads = 0;
     const fpl = http.createServer((req, res) => {
       res.setHeader("Content-Type", "application/json");
+      const path = new URL(req.url ?? "/", "http://localhost");
+      if (path.pathname === "/api/event/3/live/") {
+        res.end(
+          JSON.stringify({
+            elements: Array.from({ length: 15 }, (_, index) => ({
+              id: index + 1,
+              stats: {
+                total_points: index === 1 ? 1 + liveExtra : 1,
+                goals_scored: index === 1 && liveExtra ? 1 : 0,
+                assists: 0,
+                clean_sheets: 0,
+                goals_conceded: 0,
+                defensive_contribution: 0,
+                saves: 0,
+                bonus: 0,
+                minutes: 90,
+                can_auto_sub_out: false,
+                can_auto_sub_in: true,
+              },
+            })),
+          }),
+        );
+        return;
+      }
+      if (path.pathname === "/api/leagues-classic/314/standings/") {
+        const page = Number(path.searchParams.get("page_standings"));
+        res.end(
+          JSON.stringify({
+            standings: {
+              page,
+              has_next: true,
+              results: Array.from({ length: 50 }, (_, index) => ({
+                entry: 1_000_000 + page * 50 + index,
+                rank: (page - 1) * 50 + index + 1,
+                total: 36,
+              })),
+            },
+          }),
+        );
+        return;
+      }
       const entry = Number(req.url?.match(/entry\/(\d+)/)?.[1] ?? 1);
+      if (entry >= 1_000_000 && req.url?.includes("/picks/"))
+        matchdaySquadReads++;
       if (
         entry >= 10000 &&
         (req.url?.includes("/history/") || req.url?.includes("/transfers/"))
@@ -118,10 +172,11 @@ void test(
         res.end("{}");
         return;
       }
+      const scoreOffset = entry >= 1_000_000 ? entry % 17 : 0;
       const facts = [1, 2, 3].map((gw) => ({
         event: gw,
-        points: 12,
-        total_points: 12 * gw,
+        points: 12 + (gw === 1 ? scoreOffset : 0),
+        total_points: 12 * gw + scoreOffset,
         rank: 500,
         rank_sort: 500,
         overall_rank: 5000,
@@ -1093,6 +1148,96 @@ void test(
         },
       );
       await t.test(
+        "rescoring a saved matchday roster updates the API and a full publication takes precedence",
+        async () => {
+          const { refreshMatchday } = await import("./matchday.js");
+          const { fetchHistoryPointsByRound } = await import(
+            "../managers/transferImpactCalc.js"
+          );
+          const full = (await loadBenchmarks(3, 3)).snapshots.get(3)!;
+          await admin.query(
+            `
+            DELETE FROM analytics_publications WHERE gw=3;
+            DELETE FROM analytics_jobs;
+            UPDATE events SET data_checked=false,finished=false,is_current=true WHERE id=3`,
+          );
+          await refreshMatchday(() => false);
+          const initial = await loadBenchmarks(2, 3);
+          const start = initial.snapshots.get(3)!;
+          assert.deepEqual(start.sampleCounts, [64, 64, 128]);
+          assert.ok(start.matchday);
+          const reads = matchdaySquadReads;
+          const first = await fetch(base + "/77/analysis?start=2&end=3");
+          assert.equal(first.status, 202);
+          await first.json();
+          const profileJob = await claimJob(false, "profile");
+          assert.ok(profileJob);
+          await prepareManagerProfile(profileJob);
+          await finishJob(profileJob);
+          const personal = await fetch(base + "/77/analysis?start=2&end=3");
+          assert.equal(personal.status, 200);
+          await personal.json();
+          const detailJob = await claimJob(false, "background");
+          assert.ok(detailJob);
+          await prepareManager(detailJob);
+          await finishJob(detailJob);
+          const response = await fetch(base + "/77/analysis?start=2&end=3");
+          const result = await response.json();
+          assert.equal(response.status, 200);
+          assert.equal(result.sections.teamImpact.status, "ready");
+          assert.ok(
+            result.sections.teamImpact.data.totals.rank_per_point !== null,
+          );
+          assert.equal(
+            Math.round(result.sections.comparison.data.total_points.average),
+            24,
+          );
+
+          liveExtra = 5;
+          await refreshMatchday(() => false);
+          const scored = await loadBenchmarks(2, 3);
+          assert.notEqual(scored.revision, initial.revision);
+          assert.equal(matchdaySquadReads, reads);
+          const average =
+            scored.snapshots.get(3)?.ranges[1]?.cohorts.average
+              .avg_total_points;
+          assert.ok(average && Math.round(average) === 29);
+          await withBenchmarks(scored, async () => {
+            assert.equal(
+              (await fetchHistoryPointsByRound([2], 2, 3)).get("2:3"),
+              6,
+            );
+          });
+          const stale = await fetch(base + "/77/analysis?start=2&end=3");
+          assert.equal(stale.status, 200);
+          assert.equal((await stale.json()).stale, true);
+          const refreshJob = await claimJob(false, "background");
+          assert.ok(refreshJob);
+          await prepareManager(refreshJob);
+          await finishJob(refreshJob);
+          const refreshed = await fetch(base + "/77/analysis?start=2&end=3");
+          assert.equal(refreshed.status, 200);
+          const changed = await refreshed.json();
+          assert.equal(
+            Math.round(changed.sections.comparison.data.total_points.average),
+            29,
+          );
+          const scorer = changed.sections.teamImpact.data.players.find(
+            (player: { player_id: number }) => player.player_id === 2,
+          );
+          assert.equal(scorer?.raw_points, 7);
+          await refreshMatchday(() => false);
+          assert.equal((await loadBenchmarks(2, 3)).revision, scored.revision);
+          assert.equal(matchdaySquadReads, reads);
+
+          await publishBenchmark(full);
+          assert.equal(
+            (await loadBenchmarks(2, 3)).snapshots.get(3)?.matchday,
+            undefined,
+          );
+        },
+      );
+      await t.test(
         "manager reset retires jobs and cached results while retaining replay archives",
         async () => {
           const { resetManagerAnalytics } = await import(
@@ -1111,6 +1256,7 @@ void test(
             "analytics_manager_profiles",
             "analytics_manager_sources",
             "analytics_publications",
+            "analytics_matchday_benchmarks",
             "manager_summary",
           ])
             assert.equal(

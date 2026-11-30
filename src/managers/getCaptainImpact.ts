@@ -1,4 +1,5 @@
 import { prisma } from "../database/client.js";
+import { matchdayPlayers } from "../analytics/matchdayPlayers.js";
 import { resolvePicks } from "./resolvePicks.js";
 import { conditionalCaptainMultiplier } from "./captainMultiplier.js";
 import {
@@ -267,6 +268,8 @@ const fetchCaptainGwDetails = async (
       bonus: r.bonus,
     });
   }
+  for (const player of matchdayPlayers(startGw, endGw, playerIds))
+    map.set(playerGwKey(player.element, player.gw), player);
   return map;
 };
 

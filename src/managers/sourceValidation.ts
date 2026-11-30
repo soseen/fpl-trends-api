@@ -13,28 +13,27 @@ export const summarySchema = z.object({
   summary_event_rank: positive.nullable(),
   current_event: positive.nullable(),
 });
+export const gameweekHistorySchema = z.object({
+  event: positive.max(38),
+  points: integer,
+  total_points: integer,
+  rank: integer.nullable().transform((v) => v ?? 0),
+  rank_sort: integer.nullable().transform((v) => v ?? 0),
+  overall_rank: integer.nullable().transform((v) => v ?? 0),
+  percentile_rank: z
+    .number()
+    .nullable()
+    .optional()
+    .transform((v) => v ?? 0),
+  bank: integer,
+  value: integer,
+  event_transfers: count,
+  event_transfers_cost: count,
+  points_on_bench: integer,
+});
 export const historySchema = z
   .object({
-    current: z.array(
-      z.object({
-        event: positive.max(38),
-        points: integer,
-        total_points: integer,
-        rank: integer.nullable().transform((v) => v ?? 0),
-        rank_sort: integer.nullable().transform((v) => v ?? 0),
-        overall_rank: integer.nullable().transform((v) => v ?? 0),
-        percentile_rank: z
-          .number()
-          .nullable()
-          .optional()
-          .transform((v) => v ?? 0),
-        bank: integer,
-        value: integer,
-        event_transfers: count,
-        event_transfers_cost: count,
-        points_on_bench: integer,
-      }),
-    ),
+    current: z.array(gameweekHistorySchema),
     past: z.array(
       z.object({
         season_name: z.string(),
@@ -66,12 +65,14 @@ export const picksSchema = z.object({
     .enum(["wildcard", "freehit", "bboost", "3xc", "manager"])
     .nullable(),
   picks: z.array(pickSchema),
-  entry_history: z.object({
-    points: integer,
-    total_points: integer,
-    rank: integer.nullable(),
-    overall_rank: integer.nullable(),
-  }),
+  entry_history: z
+    .object({
+      points: integer,
+      total_points: integer,
+      rank: integer.nullable(),
+      overall_rank: integer.nullable(),
+    })
+    .passthrough(),
 });
 export const transfersSchema = z.array(
   z.object({

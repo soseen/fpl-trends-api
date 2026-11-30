@@ -99,10 +99,6 @@ const footballerName = async (id: number | null): Promise<string | null> => {
   return f?.web_name ?? null;
 };
 
-// Compute the user's captain bonus from a set of resolved captain picks
-// joined to the footballers' history table. One round-trip — UNNEST of
-// parallel arrays of (captain_element, gw) gives us the per-GW points
-// for every captained player without N+1 lookups.
 const userCaptainBonusFromPicks = async (
   captains: Array<{
     gw: number;
@@ -111,23 +107,13 @@ const userCaptainBonusFromPicks = async (
   }>,
 ): Promise<number> => {
   if (captains.length === 0) return 0;
-  const elements = captains.map((c) => c.captain_element);
+  const elements = [...new Set(captains.map((c) => c.captain_element))];
   const gws = captains.map((c) => c.gw);
-  const rows = await prisma.$queryRawUnsafe<
-    Array<{ captain_element: number; gw: number; pts: number }>
-  >(
-    `
-    SELECT pairs.captain_element, pairs.gw, COALESCE(SUM(h.total_points), 0)::int AS pts
-    FROM unnest($1::int[], $2::int[]) AS pairs(captain_element, gw)
-    LEFT JOIN history h
-      ON h.footballer_id = pairs.captain_element AND h.round = pairs.gw
-    GROUP BY pairs.captain_element, pairs.gw
-    `,
+  const ptsByKey = await fetchHistoryPointsByRound(
     elements,
-    gws,
+    Math.min(...gws),
+    Math.max(...gws),
   );
-  const ptsByKey = new Map<string, number>();
-  for (const r of rows) ptsByKey.set(`${r.captain_element}:${r.gw}`, r.pts);
 
   let bonus = 0;
   for (const c of captains) {

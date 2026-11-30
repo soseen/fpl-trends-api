@@ -67,8 +67,8 @@ export const loadBenchmarks = async (
   // Published generations are immutable. This single statement captures a
   // consistent set of IDs and payloads, even during concurrent publication.
   const rows = await prisma.$queryRaw<Array<{ id: string; payload: unknown }>>`
-    SELECT b.id,b.payload FROM analytics_publications p JOIN analytics_benchmarks b ON b.id=p.benchmark_id
-    WHERE p.season=${season} AND p.gw BETWEEN ${start} AND ${end} AND b.calculation_version=${CALCULATION_VERSION} ORDER BY p.gw
+    SELECT id,payload FROM analytics_serving_benchmarks
+    WHERE season=${season} AND gw BETWEEN ${start} AND ${end} AND calculation_version=${CALCULATION_VERSION} ORDER BY gw
   `;
   const snapshots = new Map<number, Benchmark>();
   for (const row of rows) {
@@ -148,7 +148,7 @@ export const publishBenchmark = async (
       await assertJobLease(tx, job);
     }
     await tx.$executeRaw`INSERT INTO analytics_benchmarks(id,season,gw,calculation_version,source_revision,payload,source_payload,followup_payload) VALUES (${id}::uuid,${value.season},${value.gw},${CALCULATION_VERSION},${value.sourceRevision},${JSON.stringify(value)}::jsonb,${compressed},${followupPayload}::jsonb)`;
-    await tx.$executeRaw`INSERT INTO analytics_publications(season,gw,benchmark_id) VALUES (${value.season},${value.gw},${id}::uuid) ON CONFLICT(season,gw) DO UPDATE SET benchmark_id=excluded.benchmark_id,published_at=now()`;
+    await tx.$executeRaw`INSERT INTO analytics_publications(season,gw,benchmark_id,finalized) VALUES (${value.season},${value.gw},${id}::uuid,${value.finalized}) ON CONFLICT(season,gw) DO UPDATE SET benchmark_id=excluded.benchmark_id,finalized=excluded.finalized,published_at=now()`;
   });
   return id;
 };

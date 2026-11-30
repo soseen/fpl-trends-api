@@ -126,8 +126,8 @@ export const prepareManager = async (job: Job): Promise<void> => {
   const context = await loadBenchmarks(start, end);
   if (context.season !== job.season)
     throw new AnalyticsError("season_changed", "The season changed.", false);
-  if (!context.snapshots.has(end)) return;
-
+  const endBenchmark = context.snapshots.get(end);
+  if (!endBenchmark) return;
   const hasEveryWeek = context.snapshots.size === end - start + 1;
   const result = await withBenchmarks(context, async () => {
     const [profile, population, previous] = await Promise.all([
@@ -182,39 +182,37 @@ export const prepareManager = async (job: Job): Promise<void> => {
       () => getManagerComparison(entry, start, end),
       (value) => ManagerComparisonSchema.parse(value),
     );
-    if (hasEveryWeek) {
-      const [teamImpact, transfers, captainImpact] = await Promise.all([
-        section(
-          async () => completePicks(await getTeamImpact(entry, start, end)),
-          (value) => TeamImpactSchema.parse(value),
-        ),
-        section(
-          async () => {
-            const value = completePicks(
-              await getManagerTransfers(entry, start, end),
+    const [teamImpact, transfers, captainImpact] = await Promise.all([
+      section(
+        async () => completePicks(await getTeamImpact(entry, start, end)),
+        (value) => TeamImpactSchema.parse(value),
+      ),
+      section(
+        async () => {
+          const value = completePicks(
+            await getManagerTransfers(entry, start, end),
+          );
+          if (value.incomplete)
+            throw new AnalyticsError(
+              "incomplete_transfers",
+              "Transfer history could not be refreshed.",
             );
-            if (value.incomplete)
-              throw new AnalyticsError(
-                "incomplete_transfers",
-                "Transfer history could not be refreshed.",
-              );
-            return value;
-          },
-          (value) => ManagerTransfersSchema.parse(value),
-        ),
-        section(
-          async () => completePicks(await getCaptainImpact(entry, start, end)),
-          (value) => CaptainImpactSchema.parse(value),
-        ),
-      ]);
-      Object.assign(analysis.sections, {
-        teamImpact,
-        transfers,
-        captainImpact,
-      });
-    }
-    if (!hasEveryWeek || !context.snapshots.get(end)?.finalized)
+          return value;
+        },
+        (value) => ManagerTransfersSchema.parse(value),
+      ),
+      section(
+        async () => completePicks(await getCaptainImpact(entry, start, end)),
+        (value) => CaptainImpactSchema.parse(value),
+      ),
+    ]);
+    Object.assign(analysis.sections, { teamImpact, transfers, captainImpact });
+    if (
+      !hasEveryWeek ||
+      (!endBenchmark.finalized && !endBenchmark.matchday?.checked)
+    )
       analysis.retryAfter = 20;
+    else if (endBenchmark.matchday) analysis.retryAfter = 120;
     analysis.sections.comparison = await comparison;
 
     const checked = await prisma.events.count({
@@ -280,7 +278,7 @@ export const prepareManager = async (job: Job): Promise<void> => {
     result,
     Object.keys(result.sectionErrors).length > 0
       ? 30
-      : context.snapshots.get(end)?.finalized
+      : endBenchmark.finalized || endBenchmark.matchday?.checked
         ? 300
         : 60,
   );

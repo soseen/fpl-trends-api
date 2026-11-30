@@ -1,6 +1,8 @@
 import { validSquad } from "../analytics/model.js";
+import { currentBenchmarks } from "../analytics/store.js";
+import { projectLineup } from "../analytics/matchdayScoring.js";
 import { ZodError } from "zod";
-import { fetchEntryHistory } from "./fetchManager.js";
+import { fetchLiveManagerHistory } from "./liveManagerHistory.js";
 import { errorInfo } from "../analytics/errors.js";
 import { prisma } from "../database/client.js";
 import { fetchEntryEventPicks } from "./fetchPicks.js";
@@ -180,7 +182,7 @@ export const resolvePicks = async (
   finishedGws: number[],
 ): Promise<ResolvedPicks> => {
   if (finishedGws.length === 0) return { picks: [], incomplete: false };
-  const history = await fetchEntryHistory(entryId);
+  const history = await fetchLiveManagerHistory(entryId);
   const participated = new Set(history.current.map((f) => f.event));
   finishedGws = finishedGws.filter((gw) => participated.has(gw));
   if (finishedGws.length === 0) return { picks: [], incomplete: false };
@@ -190,14 +192,55 @@ export const resolvePicks = async (
     Math.max(...finishedGws),
   );
 
-  const existing = inflight.get(key);
-  if (existing) return existing;
-
-  const promise = resolvePicksImpl(entryId, finishedGws).finally(() => {
-    inflight.delete(key);
-  });
-  inflight.set(key, promise);
-  return promise;
+  let promise = inflight.get(key);
+  if (!promise) {
+    promise = resolvePicksImpl(entryId, finishedGws).finally(() => {
+      inflight.delete(key);
+    });
+    inflight.set(key, promise);
+  }
+  const resolved = await promise;
+  const snapshots = currentBenchmarks()?.snapshots;
+  if (!snapshots) return resolved;
+  const byGw = new Map<number, PickRow[]>();
+  for (const pick of resolved.picks) {
+    const picks = byGw.get(pick.gw) ?? [];
+    picks.push(pick);
+    byGw.set(pick.gw, picks);
+  }
+  return {
+    ...resolved,
+    picks: [...byGw.entries()].flatMap(([gw, picks]) => {
+      const matchday = snapshots.get(gw)?.matchday;
+      if (!matchday || matchday.checked) return picks;
+      const chip =
+        history.chips.find((value) => value.event === gw)?.name ??
+        (picks.every((pick) => pick.multiplier > 0)
+          ? "bboost"
+          : picks.some((pick) => pick.multiplier === 3)
+            ? "3xc"
+            : null);
+      return projectLineup(
+        picks.map((p) => ({
+          element: p.element_id,
+          position: p.position,
+          multiplier: p.multiplier,
+          captain: p.is_captain,
+          vice: p.is_vice,
+        })),
+        new Map(matchday.players.map((player) => [player.element, player])),
+        chip,
+      ).map((pick) => ({
+        entry_id: entryId,
+        gw,
+        element_id: pick.element,
+        position: pick.position,
+        multiplier: pick.multiplier,
+        is_captain: pick.captain,
+        is_vice: pick.vice,
+      }));
+    }),
+  };
 };
 
 // Captain element + final multiplier per GW, derived from the resolved

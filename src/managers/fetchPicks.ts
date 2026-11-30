@@ -12,6 +12,7 @@ const client: AxiosInstance = axios.create({
   headers: { "User-Agent": USER_AGENT, Accept: "application/json" },
 });
 observeFplBackoff(client);
+const inflight = new Map<string, Promise<EntryEventPicksResponse>>();
 
 export type EntryEventPick = {
   element: number;
@@ -39,10 +40,15 @@ export const fetchEntryEventPicks = async (
   entryId: number,
   gw: number,
 ): Promise<EntryEventPicksResponse> => {
-  const { data } = await client.get<EntryEventPicksResponse>(
-    `${BASE}/entry/${entryId}/event/${gw}/picks/`,
-  );
-  return picksSchema.parse(data);
+  const url = `${BASE}/entry/${entryId}/event/${gw}/picks/`;
+  const existing = inflight.get(url);
+  if (existing) return existing;
+  const request = client
+    .get<unknown>(url)
+    .then(({ data }) => picksSchema.parse(data))
+    .finally(() => inflight.delete(url));
+  inflight.set(url, request);
+  return request;
 };
 
 // Helper: extract the captain/vice/multiplier from a picks payload. Returns
