@@ -220,14 +220,14 @@ export const enqueue = async (input: {
     ON CONFLICT(key) DO UPDATE SET status='queued',attempts=0,error_code=null,error_message=null,available_at=now(),updated_at=now()
     WHERE analytics_jobs.status IN ('succeeded','failed') AND analytics_jobs.available_at <= now()`;
 };
-export type JobLane = "all" | "profile" | "background";
+export type JobLane = "all" | Job["kind"];
 export const claimJob = async (
   benchmarksOnly = false,
   lane: JobLane = "all",
 ): Promise<Job | null> => {
   const rows = await prisma.$queryRaw<unknown[]>`WITH candidate AS (
     SELECT id FROM analytics_jobs WHERE (${benchmarksOnly}=false OR kind='benchmark')
-    AND (${lane}='all' OR (${lane}='profile')=(kind='profile'))
+    AND (${lane}='all' OR kind=${lane})
     AND ((status='queued' AND available_at<=now()) OR (status='running' AND lease_until<now()))
     ORDER BY CASE kind WHEN 'profile' THEN 0 WHEN 'benchmark' THEN 1 ELSE 2 END,created_at FOR UPDATE SKIP LOCKED LIMIT 1
   ) UPDATE analytics_jobs j SET status='running',attempts=attempts+1,lease_token=${randomUUID()}::uuid,lease_until=now()+interval '90 seconds',heartbeat_at=now(),updated_at=now()

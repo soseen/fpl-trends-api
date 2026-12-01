@@ -31,8 +31,7 @@ export const pruneWorkingFacts = async (apply = false): Promise<number> =>
       const ids = candidates.map((c) => c.entry_id);
       if (!ids.length) return 0;
       // Tables with no FK need explicit deletion. History/picks/cumulative cascade.
-      await tx.$executeRaw`DELETE FROM manager_pick_elements WHERE entry_id=ANY(${ids}::int[])`;
-      await tx.$executeRaw`DELETE FROM manager_transfers WHERE entry_id=ANY(${ids}::int[])`;
+      await tx.$executeRaw`DELETE FROM manager_squads WHERE entry_id=ANY(${ids}::int[])`;
       await tx.$executeRaw`DELETE FROM analytics_manager_sources WHERE season=${state.season} AND entry_id=ANY(${ids}::int[])`;
       await tx.$executeRaw`DELETE FROM manager_summary WHERE entry_id=ANY(${ids}::int[])`;
       return ids.length;

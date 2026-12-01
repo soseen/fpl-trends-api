@@ -112,6 +112,15 @@ void test(
         "utf8",
       ),
     );
+    await admin.query(
+      await fs.readFile(
+        new URL(
+          "../../prisma/migrations/20261201140000_compact_manager_squads/migration.sql",
+          import.meta.url,
+        ),
+        "utf8",
+      ),
+    );
     url.searchParams.set("options", `-c search_path=${schema}`);
     process.env["DATABASE_URL"] = url.toString();
     process.env["ANALYTICS_READ_DATABASE_URL"] = url.toString();
@@ -413,7 +422,22 @@ void test(
             start: 2,
             end: 2,
           });
-          const [a, b] = await Promise.all([claimJob(), claimJob()]);
+          await enqueue({
+            key: "claim-manager",
+            kind: "manager",
+            season: "2026-27",
+            entry: 1,
+            start: 1,
+            end: 2,
+          });
+          const [a, b] = await Promise.all([
+            claimJob(false, "benchmark"),
+            claimJob(false, "benchmark"),
+          ]);
+          const detail = await claimJob(false, "manager");
+          assert.equal(detail?.kind, "manager");
+          assert.ok(detail);
+          await finishJob(detail);
           assert.ok(a && b);
           assert.notEqual(a.id, b.id);
           await finishJob({ ...a, lease_token: b.lease_token });
@@ -483,7 +507,7 @@ void test(
               );
               assert.equal(ready.retryAfter, 20);
             }
-            assert.equal(await claimJob(false, "background"), null);
+            assert.equal(await claimJob(false, "manager"), null);
 
             await admin.query(
               "UPDATE app_metadata SET value='0' WHERE key='analytics_bulk_refresh_in_progress'",
@@ -500,7 +524,7 @@ void test(
               finalized: false,
             });
             assert.equal((await fetch(partialRange)).status, 200);
-            const upgrade = await claimJob(false, "background");
+            const upgrade = await claimJob(false, "manager");
             assert.ok(upgrade);
             assert.equal(upgrade.kind, "manager");
             await prepareManager(upgrade);
@@ -538,7 +562,7 @@ void test(
           const personal = await fetch(`${base}/1/analysis?start=1&end=3`);
           assert.equal(personal.status, 200);
 
-          const job = await claimJob(false, "background");
+          const job = await claimJob(false, "manager");
           assert.ok(job);
           await prepareManager(job);
           await finishJob(job);
@@ -627,11 +651,21 @@ void test(
                 [entry, gw, stratum],
               );
             }
-            for (const p of squad())
-              await admin.query(
-                `INSERT INTO manager_pick_elements(entry_id,gw,element_id,position,multiplier,is_captain,is_vice) VALUES ($1,3,$2,$3,$4,$5,$6) ON CONFLICT(entry_id,gw,element_id) DO NOTHING`,
-                [entry, p.element, p.position, p.multiplier, p.captain, p.vice],
-              );
+            const { persistPickElements } = await import(
+              "../managers/persistPickElements.js"
+            );
+            assert.ok(entry);
+            await persistPickElements(
+              entry,
+              3,
+              squad().map((p) => ({
+                element: p.element,
+                position: p.position,
+                multiplier: p.multiplier,
+                is_captain: p.captain,
+                is_vice_captain: p.vice,
+              })),
+            );
           }
           await buildBenchmark("2026-27", 3);
           const snapshot = (await loadBenchmarks(1, 3)).snapshots.get(3)!;
@@ -685,7 +719,7 @@ void test(
             `INSERT INTO manager_picks(entry_id,gw,captain_element,captain_multiplier,sample_stratum,sampled_at_gw) VALUES (4,3,1,2,1,3)`,
           );
           await admin.query(
-            `INSERT INTO manager_pick_elements(entry_id,gw,element_id,position,multiplier,is_captain,is_vice) SELECT 4,gw,element_id,position,multiplier,is_captain,is_vice FROM manager_pick_elements WHERE entry_id=1 AND gw=3`,
+            `INSERT INTO manager_squads(entry_id,gw,element_ids,positions,multipliers,captains,vice_captains) SELECT 4,gw,element_ids,positions,multipliers,captains,vice_captains FROM manager_squads WHERE entry_id=1 AND gw=3`,
           );
           await assert.rejects(
             buildBenchmark("2026-27", 3),
@@ -694,7 +728,7 @@ void test(
           );
           assert.equal((await loadBenchmarks(1, 3)).revision, good);
           await admin.query(
-            "DELETE FROM manager_pick_elements WHERE entry_id=4; DELETE FROM manager_summary WHERE entry_id=4",
+            "DELETE FROM manager_squads WHERE entry_id=4; DELETE FROM manager_summary WHERE entry_id=4",
           );
           await admin.query("UPDATE manager_history SET points=999 WHERE gw=3");
           await admin.query(
@@ -1204,7 +1238,7 @@ void test(
           const personal = await fetch(base + "/77/analysis?start=2&end=3");
           assert.equal(personal.status, 200);
           await personal.json();
-          const detailJob = await claimJob(false, "background");
+          const detailJob = await claimJob(false, "manager");
           assert.ok(detailJob);
           await prepareManager(detailJob);
           await finishJob(detailJob);
@@ -1239,7 +1273,7 @@ void test(
           const stale = await fetch(base + "/77/analysis?start=2&end=3");
           assert.equal(stale.status, 200);
           assert.equal((await stale.json()).stale, true);
-          const refreshJob = await claimJob(false, "background");
+          const refreshJob = await claimJob(false, "manager");
           assert.ok(refreshJob);
           await prepareManager(refreshJob);
           await finishJob(refreshJob);

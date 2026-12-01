@@ -29,8 +29,7 @@ export const resetManagerAnalytics = async (): Promise<void> => {
     prisma.$executeRaw`DELETE FROM analytics_publications WHERE season=(SELECT value FROM app_metadata WHERE key='current_season')`,
     prisma.$executeRawUnsafe(`
       TRUNCATE
-        manager_pick_elements,
-        manager_transfers,
+        manager_squads,
         manager_cumulative,
         manager_history,
         manager_picks,

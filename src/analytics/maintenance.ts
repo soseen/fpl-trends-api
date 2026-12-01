@@ -17,8 +17,7 @@ export const maintainAnalytics = async (): Promise<void> => {
       AND NOT EXISTS(SELECT 1 FROM manager_summary ms WHERE ms.entry_id=s.entry_id)
       AND NOT EXISTS(SELECT 1 FROM analytics_manager_results r WHERE r.entry_id=s.entry_id AND r.created_at>now()-interval '30 days')
       AND NOT EXISTS(SELECT 1 FROM analytics_jobs j WHERE j.entry_id=s.entry_id AND j.status IN ('queued','running')) LIMIT 500
-  ), picks AS (DELETE FROM manager_pick_elements WHERE entry_id IN (SELECT entry_id FROM stale) RETURNING entry_id),
-  transfers AS (DELETE FROM manager_transfers WHERE entry_id IN (SELECT entry_id FROM stale) RETURNING entry_id)
+  ), picks AS (DELETE FROM manager_squads WHERE entry_id IN (SELECT entry_id FROM stale) RETURNING entry_id)
   DELETE FROM analytics_manager_sources WHERE entry_id IN (SELECT entry_id FROM stale)`;
   await prisma.$executeRaw`DELETE FROM analytics_benchmarks b USING (
     SELECT id,row_number() OVER(PARTITION BY season,gw ORDER BY created_at DESC,id) AS n FROM analytics_benchmarks

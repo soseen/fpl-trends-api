@@ -18,6 +18,7 @@ import {
 import { AnalyticsError } from "./errors.js";
 import { publishBenchmark, seasonState, type Job } from "./store.js";
 import { transfersSchema } from "../managers/sourceValidation.js";
+import type { PickRow } from "../managers/resolvePicks.js";
 
 export const buildBenchmark = async (
   season: string,
@@ -164,10 +165,11 @@ export const buildBenchmark = async (
               orderBy: [{ entry_id: "asc" }, { gw: "asc" }],
             }),
           ),
-          batched((batch) =>
-            tx.manager_pick_elements.findMany({
-              where: { entry_id: { in: batch }, gw },
-            }),
+          batched(
+            (batch) => tx.$queryRaw<PickRow[]>`
+            SELECT entry_id, gw, element_id, position, multiplier, is_captain, is_vice
+            FROM manager_squad_picks WHERE gw=${gw} AND entry_id=ANY(${batch}::int[])
+            ORDER BY entry_id, element_id`,
           ),
           batched((batch) =>
             tx.manager_picks.findMany({

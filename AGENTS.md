@@ -110,8 +110,8 @@ results, and publication IDs and enqueue jobs. The worker calls FPL and runs
 population calculations.
 The worker entry point is src/analytics/worker.ts (analytics:worker); production
 PM2 config runs fpl-trends-api and fpl-trends-analytics separately.
-The analytics worker has a personal results slot, a full benchmark and
-analysis slot, and an independent matchday feed loop. HTTP handlers resolve
+The analytics worker has separate slots for personal profiles, manager ranges,
+and full benchmarks, plus an independent matchday feed loop. HTTP handlers resolve
 published revisions through analytics_serving_benchmarks.
 
 ## Data And Season Model
@@ -156,11 +156,13 @@ Manager analytics:
 - `manager_history`: per-manager per-GW points, transfers, hits, bench
   points
 - `manager_picks`: per-manager per-GW captain/vice/chip summary
-- `manager_pick_elements`: lazy full XV for team-impact endpoints
+- `manager_squads`: compact ordered squad per manager and GW
+  with `manager_squad_picks` for per-player reads
 - `manager_cumulative`: running manager totals by GW, used for fast range
   subtraction
-- `manager_transfers`: retired transfer rows retained for recovery until the
-  storage cleanup
+- `manager_pick_elements` and `manager_transfers`: empty targets for restoring
+  pre-compaction data. See the compact storage rollout and rollback in
+  `docs/analytics-rollout.md`.
 - `analytics_manager_profiles`: shared personal results across a manager's ranges
 - `analytics_manager_sources`: validated transfer snapshots and pick freshness records
 - `analytics_comparison_snapshots`: small reference values for every range at

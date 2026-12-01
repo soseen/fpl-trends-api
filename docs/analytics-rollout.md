@@ -14,8 +14,7 @@ the same release window: the former seven manager routes are replaced by
   from a smoke test over HTTPS through production nginx.
 - Chrome at 390 px rendered the slider, a gray Accuracy meter for GW8–12,
   and a green meter and comparisons for GW3–7. The test recorded zero
-  runtime exceptions and zero horizontal overflow. Liveness returned HTTP
-  200. Readiness remained HTTP 503 with 11 of 12 publications. Disk headroom
+  runtime exceptions and zero horizontal overflow. Liveness returned HTTP 200. Readiness remained HTTP 503 with 11 of 12 publications. Disk headroom
   was 3.90 GiB, below the 4 GiB cutoff for collection and benchmark builds.
 
 - Top 10k follow-up deployed 28 October 2026 with calculation version 2 and
@@ -470,3 +469,80 @@ operational testing with the eventual storage host; that cannot be validated
 without a destination. PostgreSQL [resource limits](https://www.postgresql.org/docs/16/runtime-config-resource.html)
 complement the application timeouts and disk preflight, but do not replace a
 backup or prevent every PostgreSQL failure.
+
+## Compact manager storage release
+
+The range slider and all comparison columns use the same published results.
+Manager range jobs, personal profile jobs and benchmark jobs each have one
+worker slot. A long benchmark build can continue while a manager's results
+are prepared. The target for an uncommon range is usable results in 15
+seconds under normal FPL and server load. A cold manager may need to fetch
+their squad and transfer history from FPL. Saved sections remain visible
+during a refresh.
+
+One `manager_squads` row stores each manager's ordered squad for a gameweek,
+including positions, multipliers, captain and vice-captain flags. The
+`manager_squad_picks` view expands those arrays. The migration preserves
+individual pick timestamps when they differ and retains incomplete legacy
+squads so existing validation can refresh them from FPL. Comparison and
+replay data formats are unchanged.
+
+### Rollout
+
+1. Tag the current production commits in both repositories. Check free disk,
+   worker and cron status, then use a known public canary on Last 5, Last 10,
+   All and a custom range. Record the time to the first data and all seven
+   sections.
+2. Apply the additive squad migration and the concurrent removal of the
+   redundant legacy transfer index. On the database host, run
+   `node scripts/archive-manager-transfers.mjs /absolute/private/directory --retire`.
+   Stage the archive under the deploy user's private directory. The script
+   writes a PostgreSQL archive from a single snapshot, reads back every record,
+   checks the count and saves a SHA-256 manifest before it truncates the retired
+   transfer table. The validated transfer snapshots and benchmark archives
+   remain in PostgreSQL.
+3. Run `node scripts/compact-manager-storage.mjs prepare` with the old release
+   serving. This copies in bounded batches and checks that every pick can be
+   reconstructed. It compacts an old squad JSON payload only if every field
+   matches the corresponding squad. It copies other payloads and all freshness
+   metadata. Temporary triggers record managers whose source rows change during
+   the copy.
+4. Run `node scripts/compact-manager-storage.mjs sync` to catch up with those
+   writes. Build the new API in a staging directory. Coordinate the short
+   cutover with the bulk refresh and manager collector locks, then drain the old
+   analytics worker. Run `node scripts/compact-manager-storage.mjs cutover`.
+   This applies the final changes and swaps the source cache in one transaction
+   with bounded lock waits. Start the new worker and API, then resume scheduled
+   ingestion.
+5. Check API readiness, re-run the preset and custom-range canaries, and verify
+   the rank, all applicable comparison cells and impact sections. Check that
+   the production frontend renders the Accuracy meter and the comparison table.
+   Then run `node scripts/compact-manager-storage.mjs reclaim` and record the
+   available bytes with `df -B1 /`. This releases the old squad rows and the
+   original source cache's relation files. Check PostgreSQL's relation sizes
+   after reclamation. The older serving results, comparisons and replay
+   archives remain available. [PostgreSQL disk-space recovery](https://www.postgresql.org/docs/16/routine-vacuuming.html#VACUUM-FOR-SPACE-RECOVERY)
+6. Tag the verified release in both repositories. Check the next collector pass
+   and benchmark queue. Preserve the release tags and private transfer archive
+   together with the recovery instructions.
+
+### Rollback
+
+A rollback to `my-trends-storage-2026-12-01` uses the compact schema and the
+tagged frontend release. Run the usual build, compatibility check and PM2
+cutover. The pre-change tag is `my-trends-storage-before-2026-12-01`.
+
+Before starting code from the pre-change tag, stop the worker and coordinate
+the collector and bulk refresh locks. On the compact release, run
+`node scripts/compact-manager-storage.mjs restore-squads`. It repopulates the
+old per-player table from the compact squads. Leave room for both stores and
+their indexes and wait for the command to complete before starting the old
+worker. The compact source cache already has the marker format that this
+release reads.
+
+Historical offline transfer builders also need the transfer archive. Verify
+its SHA-256 against the saved manifest, then restore it with
+`pg_restore --data-only --exit-on-error` using the local PostgreSQL connection
+and the empty `manager_transfers` table. The archive is on the production disk
+and supports a storage rollback on that host. Complete host or disk loss still
+requires a rebuild or an independent backup.

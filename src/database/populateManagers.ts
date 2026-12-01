@@ -323,17 +323,18 @@ const hasCompletePicksForGw = async (
 ): Promise<boolean> => {
   if (gw < 1) return true;
 
-  const [existing, elementRows] = await Promise.all([
+  const [existing, squad] = await Promise.all([
     prisma.manager_picks.findUnique({
       where: { entry_id_gw: { entry_id: entryId, gw } },
       select: { gw: true },
     }),
-    prisma.manager_pick_elements.count({
-      where: { entry_id: entryId, gw },
+    prisma.manager_squads.findUnique({
+      where: { entry_id_gw: { entry_id: entryId, gw } },
+      select: { element_ids: true },
     }),
   ]);
 
-  return Boolean(existing && elementRows >= 15);
+  return Boolean(existing && squad && squad.element_ids.length >= 15);
 };
 
 const processEntry = async (
@@ -519,16 +520,17 @@ const ingestPicksForMissingGws = async (
   if (currentGw < 1) return;
   if (governor.shouldAbort) return;
 
-  const [existing, elementRows] = await Promise.all([
+  const [existing, squad] = await Promise.all([
     prisma.manager_picks.findUnique({
       where: { entry_id_gw: { entry_id: entryId, gw: currentGw } },
       select: { gw: true },
     }),
-    prisma.manager_pick_elements.count({
-      where: { entry_id: entryId, gw: currentGw },
+    prisma.manager_squads.findUnique({
+      where: { entry_id_gw: { entry_id: entryId, gw: currentGw } },
+      select: { element_ids: true },
     }),
   ]);
-  if (existing && elementRows >= 15 && !refresh) {
+  if (existing && squad && squad.element_ids.length >= 15 && !refresh) {
     await prisma.manager_picks.update({
       where: { entry_id_gw: { entry_id: entryId, gw: currentGw } },
       data: {

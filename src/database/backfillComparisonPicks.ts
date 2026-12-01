@@ -93,8 +93,8 @@ const findMissingPairs = async (
     LEFT JOIN manager_picks mp
       ON mp.entry_id = c.entry_id AND mp.gw = c.gw
     LEFT JOIN LATERAL (
-      SELECT COUNT(*)::int AS pick_elements
-      FROM manager_pick_elements mpe
+      SELECT cardinality(element_ids) AS pick_elements
+      FROM manager_squads mpe
       WHERE mpe.entry_id = c.entry_id AND mpe.gw = c.gw
     ) mpe ON true
     WHERE mp.entry_id IS NULL

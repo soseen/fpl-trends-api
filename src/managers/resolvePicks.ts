@@ -11,16 +11,13 @@ import { delay } from "../utils.js";
 
 // Shared picks resolver for getTeamImpact and getManagerComparison.
 //
-// Reads what's already persisted in `manager_pick_elements` for the entry
+// Reads what's already persisted in `manager_squads` for the entry
 // and (start, end) range, then fetches any missing GWs from the FPL API in
 // parallel batches and persists the results. Both endpoints fire in
 // parallel from the My Trends frontend on every slider move, so this
 // module also keeps an in-flight de-dup map: when comparison and
 // team-impact arrive within ~10ms of each other, the second caller awaits
 // the first's promise rather than re-issuing 26 FPL fetches.
-//
-// `manager_pick_elements` has its own DLL-locked-on-Windows-dev quirk so
-// we use raw SQL throughout — same approach getTeamImpact already uses.
 
 // Match the batching used by the previous in-place resolvers so we don't
 // burst the FPL API harder than the previous comparison/team-impact paths.
@@ -50,16 +47,12 @@ export const readPersistedPicks = async (
   startGw: number,
   endGw: number,
 ): Promise<PickRow[]> => {
-  return prisma.$queryRawUnsafe<PickRow[]>(
-    `
+  return prisma.$queryRaw<PickRow[]>`
     SELECT entry_id, gw, element_id, position, multiplier, is_captain, is_vice
-    FROM manager_pick_elements
-    WHERE entry_id = $1 AND gw BETWEEN $2 AND $3
-    `,
-    entryId,
-    startGw,
-    endGw,
-  );
+    FROM manager_squad_picks
+    WHERE entry_id = ${entryId} AND gw BETWEEN ${startGw} AND ${endGw}
+    ORDER BY gw, position, element_id
+  `;
 };
 
 // In-flight de-dup. Keyed on (entryId, startGw, endGw) — the natural cache
@@ -70,7 +63,7 @@ export const readPersistedPicks = async (
 //
 // Entries are deleted on completion (success or failure) so subsequent
 // requests with the same key go through normally; the underlying
-// `manager_pick_elements` cache is what gives the warm-cache speedup.
+// `manager_squads` cache is what gives the warm-cache speedup.
 const inflight = new Map<string, Promise<ResolvedPicks>>();
 const inflightKey = (entryId: number, startGw: number, endGw: number): string =>
   `${entryId}:${startGw}:${endGw}`;
@@ -173,7 +166,7 @@ const resolvePicksImpl = async (
 };
 
 // Resolve the user's full XV per GW for every finished GW in the range,
-// preferring the `manager_pick_elements` DB cache and falling back to
+// preferring the `manager_squads` DB cache and falling back to
 // FPL for any uncached GWs. Concurrent callers asking for the exact same
 // (entryId, startGw, endGw) share a single in-flight promise, so
 // comparison and team-impact firing in parallel never double the FPL load.

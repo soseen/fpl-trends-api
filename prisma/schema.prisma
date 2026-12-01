@@ -385,11 +385,8 @@ model manager_picks {
   @@index([captain_element])
 }
 
-// Full XV per (entry_id, gw) for users who have hit the team-impact endpoint.
-// Lazy-populated only on demand — we don't backfill the sample. The FPL
-// `multiplier` field is the post-finalised value (0 benched / 1 starter / 2
-// captain / 3 triple captain), already accounting for autosubs and bench
-// boost, so downstream code can treat it as ground truth.
+// Retired per-player squad storage. Kept empty for recovery to the pre-compaction
+// release. Reconstruct the rows from manager_squad_picks before that rollback.
 model manager_pick_elements {
   entry_id   Int
   gw         Int
@@ -403,6 +400,23 @@ model manager_pick_elements {
   @@id([entry_id, gw, element_id])
   @@index([entry_id, gw])
   @@index([gw, element_id])
+}
+
+// Ordered full squad per manager and GW. A migrated squad with heterogeneous
+// per-player fetch times retains those exact times in pick_fetched_at.
+model manager_squads {
+  entry_id      Int
+  gw            Int
+  element_ids   Int[]
+  positions     Int[]
+  multipliers   Int[]
+  captains      Boolean[]
+  vice_captains Boolean[]
+  fetched_at    DateTime   @default(now())
+  pick_fetched_at DateTime[] @default([])
+
+  @@id([entry_id, gw])
+  @@index([gw, entry_id])
 }
 
 // Per-(entry_id, gw) running totals up to and including that GW.
@@ -475,19 +489,8 @@ model manager_cumulative {
   @@index([gw, stratum, entry_id])
 }
 
-// One row per FPL transfer the manager has ever made (filtered to a range
-// at query time via gw). Sourced from `entry/{id}/transfers/`. Populated
-// opportunistically when the user queries their own /transfers or /comparison
-// endpoints; sample-wide transfer-log enrichment is maintained by
-// populateManagers, with MANAGER_INGEST_SAMPLE_TRANSFERS available as a
-// rate-limit kill switch.
-//
-// Used by:
-//   - getManagerTransfers (per-user view, joins to history for points)
-//   - getManagerComparison.sample_avg_pts_per_transfer (aggregated across
-//     stratum, range-conditional on gw and end_gw — can't live as a
-//     cumulative because the per-transfer points window depends on the
-//     query's end_gw).
+// Retired transfer rows retained as an empty restore target. Active analytics
+// use validated transfer snapshots and published replay input.
 model manager_transfers {
   entry_id    Int
   gw          Int
@@ -498,7 +501,6 @@ model manager_transfers {
   fetched_at  DateTime @default(now())
 
   @@id([entry_id, gw, in_element, out_element])
-  @@index([entry_id, gw])
 }
 
 // Per-(stratum, gw, captain_element, captain_multiplier) pick counts.

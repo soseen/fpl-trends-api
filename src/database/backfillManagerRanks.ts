@@ -34,7 +34,7 @@ const fetchPendingEntryIds = async (): Promise<number[]> => {
     )
       AND EXISTS (
         SELECT 1
-        FROM manager_pick_elements mpe
+        FROM manager_squads mpe
         WHERE mpe.entry_id = ms.entry_id
       )
     ORDER BY md5(ms.entry_id::text)

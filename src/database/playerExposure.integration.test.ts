@@ -54,9 +54,13 @@ void test(
         CREATE TABLE manager_picks (
           entry_id int, gw int, sample_stratum int, sampled_at_gw int
         );
-        CREATE TABLE manager_pick_elements (
-          entry_id int, gw int, element_id int, multiplier int
+        CREATE TABLE manager_squads (
+          entry_id int, gw int, element_ids int[], multipliers int[]
         );
+        CREATE VIEW manager_squad_picks AS
+        SELECT s.entry_id, s.gw, p.element_id, p.multiplier
+        FROM manager_squads s
+        CROSS JOIN LATERAL unnest(s.element_ids, s.multipliers) p(element_id,multiplier);
         CREATE TABLE rank_band_player_exposure_gw (
           rank_band int, gw int, element_id int, sample_size int,
           squad_picks int, active_picks int, effective_multiplier_sum int,
@@ -72,12 +76,13 @@ void test(
         SELECT entry_id, gw, stratum, gw
         FROM (VALUES (101, 1), (102, 2), (103, 3)) AS managers(entry_id, stratum)
         CROSS JOIN generate_series(1, 3) gw;
-        INSERT INTO manager_pick_elements
-        SELECT entry_id, gw, element_id, multiplier
+        INSERT INTO manager_squads
+        SELECT entry_id, gw, array_agg(element_id ORDER BY element_id), array_agg(multiplier ORDER BY element_id)
         FROM (VALUES (101, 11, 2), (101, 12, 0), (102, 11, 1),
                      (102, 13, 2), (103, 12, 2), (103, 13, 1))
           AS picks(entry_id, element_id, multiplier)
-        CROSS JOIN generate_series(1, 3) gw;
+        CROSS JOIN generate_series(1, 3) gw
+        GROUP BY entry_id, gw;
       `);
 
       await rebuildRankBandPlayerExposure();
@@ -89,8 +94,8 @@ void test(
       for (const gw of [3, 1]) {
         const before = await read();
         await prisma.$executeRawUnsafe(
-          `UPDATE manager_pick_elements SET multiplier = 3
-           WHERE entry_id = 101 AND element_id = 11 AND gw = $1`,
+          `UPDATE manager_squads SET multipliers[1] = 3
+           WHERE entry_id = 101 AND element_ids[1] = 11 AND gw = $1`,
           gw,
         );
         await rebuildRankBandPlayerExposure({ gwOnly: gw });

@@ -162,7 +162,7 @@ export const rebuildRankBandPlayerExposure = async ({
           mpe.element_id,
           mpe.multiplier,
           mp.sample_stratum
-        FROM manager_pick_elements mpe
+        FROM manager_squad_picks mpe
         JOIN manager_picks mp
           ON mp.entry_id = mpe.entry_id
          AND mp.gw = mpe.gw
@@ -284,7 +284,7 @@ export const rebuildRankBandPlayerExposure = async ({
             WHEN mh_end.overall_rank <= 100000 THEN 2
             ELSE 3
           END AS outcome_stratum
-        FROM manager_pick_elements mpe
+        FROM manager_squad_picks mpe
         JOIN manager_history mh_end
           ON mh_end.entry_id = mpe.entry_id
          AND mh_end.gw = mpe.gw
@@ -488,6 +488,13 @@ export const rebuildStratumGwRunningStats = async (): Promise<void> => {
 export const rebuildStratumRangeXferAvg = async (options?: {
   endGwOnly?: number;
 }): Promise<void> => {
+  const [legacy] = await prisma.$queryRaw<Array<{ available: boolean }>>`
+    SELECT EXISTS (SELECT 1 FROM manager_transfers) AS available
+  `;
+  if (!legacy?.available)
+    throw new Error(
+      "Legacy transfers require a restore before rebuilding retired aggregates.",
+    );
   const sampledGw = await prisma.manager_cumulative.aggregate({
     _max: { gw: true },
   });

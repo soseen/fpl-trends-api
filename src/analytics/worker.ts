@@ -87,17 +87,17 @@ if (
     let lastMaintenance = 0;
     try {
       do {
-        if (lane !== "profile" && Date.now() - lastHeartbeat > 20_000) {
+        if (lane === "benchmark" && Date.now() - lastHeartbeat > 20_000) {
           await prisma.$executeRaw`INSERT INTO app_metadata(key,value) VALUES ('analytics_worker_heartbeat',${new Date().toISOString()} ) ON CONFLICT(key) DO UPDATE SET value=excluded.value`;
           lastHeartbeat = Date.now();
         }
         const worked = await runOneJob(lane);
         if (process.argv.includes("--once")) break;
-        if (lane !== "profile" && Date.now() - lastMaintenance > 60_000) {
+        if (lane === "benchmark" && Date.now() - lastMaintenance > 60_000) {
           await maintainAnalytics();
           lastMaintenance = Date.now();
         }
-        if (!worked) await delay(lane === "profile" ? 500 : 1000);
+        if (!worked) await delay(lane === "benchmark" ? 1000 : 500);
       } while (!stopping);
     } catch (error) {
       stopping = true;
@@ -125,7 +125,8 @@ if (
     if (process.argv.includes("--once")) await run("all");
     else {
       const results = await Promise.allSettled([
-        run("background"),
+        run("benchmark"),
+        run("manager"),
         run("profile"),
         runMatchday(),
       ]);

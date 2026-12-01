@@ -29,37 +29,23 @@ export const persistPickElements = async (
       "FPL returned an incomplete or invalid squad.",
     );
 
-  const values: unknown[] = [];
-  const tuples = picks.map((p, i) => {
-    const base = i * 7;
-    values.push(
-      entryId,
-      gw,
-      p.element,
-      p.position,
-      p.multiplier,
-      p.is_captain,
-      p.is_vice_captain,
-    );
-    return `($${base + 1}, $${base + 2}, $${base + 3}, $${base + 4}, $${base + 5}, $${base + 6}, $${base + 7})`;
-  });
+  const ordered = [...picks].sort((a, b) => a.position - b.position);
+  const squad = {
+    element_ids: ordered.map((p) => p.element),
+    positions: ordered.map((p) => p.position),
+    multipliers: ordered.map((p) => p.multiplier),
+    captains: ordered.map((p) => p.is_captain),
+    vice_captains: ordered.map((p) => p.is_vice_captain),
+    fetched_at: new Date(),
+    pick_fetched_at: [],
+  };
 
   await prisma.$transaction(async (tx) => {
-    await tx.$executeRaw`DELETE FROM manager_pick_elements WHERE entry_id=${entryId} AND gw=${gw}`;
-    await tx.$executeRawUnsafe(
-      `
-    INSERT INTO manager_pick_elements
-      (entry_id, gw, element_id, position, multiplier, is_captain, is_vice)
-    VALUES ${tuples.join(", ")}
-    ON CONFLICT (entry_id, gw, element_id) DO UPDATE SET
-      position = EXCLUDED.position,
-      multiplier = EXCLUDED.multiplier,
-      is_captain = EXCLUDED.is_captain,
-      is_vice = EXCLUDED.is_vice,
-      fetched_at = NOW()
-    `,
-      ...values,
-    );
+    await tx.manager_squads.upsert({
+      where: { entry_id_gw: { entry_id: entryId, gw } },
+      create: { entry_id: entryId, gw, ...squad },
+      update: squad,
+    });
     const [season, event] = await Promise.all([
       tx.app_metadata.findUnique({ where: { key: "current_season" } }),
       tx.events.findUnique({
