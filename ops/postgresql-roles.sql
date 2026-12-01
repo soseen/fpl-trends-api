@@ -5,7 +5,7 @@ GRANT CONNECT ON DATABASE "fpl-trends-db" TO fpl_analytics_read;
 GRANT USAGE ON SCHEMA public TO fpl_analytics_read;
 GRANT SELECT ON app_metadata, events, analytics_benchmarks, analytics_publications,
  analytics_jobs, analytics_manager_results, analytics_manager_profiles,
- analytics_serving_benchmarks, analytics_matchday_benchmarks TO fpl_analytics_read;
+ analytics_serving_benchmarks, analytics_matchday_benchmarks, analytics_comparison_snapshots TO fpl_analytics_read;
 GRANT INSERT, UPDATE ON analytics_jobs TO fpl_analytics_read;
 ALTER ROLE fpl_analytics_read SET statement_timeout='2s';
 ALTER ROLE fpl_analytics_read SET lock_timeout='500ms';

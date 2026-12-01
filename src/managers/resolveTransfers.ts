@@ -5,7 +5,6 @@ import { prisma } from "../database/client.js";
 import { fetchEntryTransfers, type FplTransfer } from "./fetchTransfers.js";
 
 // The validated transfer snapshot preserves chronology and repeated moves.
-// Older accounts can still have only relational rows until FPL is reachable.
 
 export type TransferRow = {
   entry_id: number;
@@ -21,18 +20,6 @@ export type ResolvedTransfers = {
   // True if the FPL fetch failed; the persisted rows (if any) are still
   // returned so the endpoint can serve a best-effort response.
   incomplete: boolean;
-};
-
-const readPersisted = async (entryId: number): Promise<TransferRow[]> => {
-  return prisma.$queryRawUnsafe<TransferRow[]>(
-    `
-    SELECT entry_id, gw, in_element, out_element, in_cost, out_cost
-    FROM manager_transfers
-    WHERE entry_id = $1
-    ORDER BY gw ASC
-    `,
-    entryId,
-  );
 };
 
 const setHasTransferHistory = async (
@@ -77,9 +64,7 @@ const resolveImpl = async (entryId: number): Promise<ResolvedTransfers> => {
         in_cost: t.element_in_cost,
         out_cost: t.element_out_cost,
       }));
-  const persisted = source
-    ? normalized(source.payload)
-    : await readPersisted(entryId);
+  const persisted = source ? normalized(source.payload) : [];
   if (source && Date.now() - source.fetched_at.getTime() < 60_000)
     return { rows: persisted, incomplete: false };
 

@@ -19,6 +19,11 @@ import { gameweekHistorySchema } from "../managers/sourceValidation.js";
 import { delay } from "../utils.js";
 import { calculateBenchmarkAsync } from "./calculate.js";
 import {
+  historicalPlayerPoints,
+  loadComparisonTransfers,
+} from "./comparisonInputs.js";
+import { publishComparisonSnapshot } from "./comparisonSnapshots.js";
+import {
   CALCULATION_VERSION,
   matchdayPlayerSchema,
   pointKey,
@@ -71,7 +76,12 @@ const feedSchema = z.object({
 
 const rosterSchema = z.array(sampleManagerSchema).max(256);
 type Entry = { entry: number; stratum: Stratum; cluster?: number };
-type Event = { id: number; population: number; data_checked: boolean };
+type Event = {
+  id: number;
+  population: number;
+  data_checked: boolean;
+  has_comparison: boolean;
+};
 
 const hash = (input: string) =>
   createHash("sha256").update(input).digest("hex");
@@ -306,14 +316,15 @@ export const refreshMatchday = async (
   if (stopping() || fplBackoffRemaining() > 0) return;
   const state = await seasonState({ allowBulkRefresh: true });
   const [event] = await prisma.$queryRaw<Event[]>(Prisma.sql`
-    SELECT e.id,e.data_checked,${Prisma.raw(rankedPopulationSql("e"))} AS population
+    SELECT e.id,e.data_checked,${Prisma.raw(rankedPopulationSql("e"))} AS population,c.id IS NOT NULL AS has_comparison
     FROM events e
     LEFT JOIN analytics_publications p ON p.season=${state.season} AND p.gw=e.id
     LEFT JOIN analytics_benchmarks b ON b.id=p.benchmark_id AND b.calculation_version=${CALCULATION_VERSION}
     LEFT JOIN analytics_matchday_benchmarks m ON m.season=${state.season} AND m.gw=e.id AND m.calculation_version=${CALCULATION_VERSION}
+    LEFT JOIN analytics_comparison_snapshots c ON c.season=${state.season} AND c.gw=e.id
     WHERE (e.is_current OR e.id=(SELECT MAX(id) FROM events) OR (e.finished AND b.id IS NULL))
       AND (b.id IS NULL OR NOT p.finalized)
-      AND (NOT e.data_checked OR m.data_checked IS DISTINCT FROM true)
+      AND (NOT e.data_checked OR m.data_checked IS DISTINCT FROM true OR c.id IS NULL)
     ORDER BY e.id DESC LIMIT 1`);
   if (!event || event.population <= 0) return;
   const saved = await prisma.analytics_matchday_benchmarks.findUnique({
@@ -325,22 +336,38 @@ export const refreshMatchday = async (
     JSON.stringify([event.data_checked, event.population, players]),
   );
   if (
+    event.has_comparison &&
     saved?.calculation_version === CALCULATION_VERSION &&
     saved.feed_hash === feedHash
   )
     return;
 
   const cached = rosterSchema.safeParse(saved?.roster);
-  const deadline = Date.now() + 90_000;
+  const deadline = Date.now() + 120_000;
   const pauseCollection = () => stopping() || Date.now() >= deadline;
   const roster = await withBenchmarks(
     { ...state, revision: "", snapshots: new Map() },
     async () => {
-      if (!event.data_checked && cached.success) return cached.data;
+      if (!event.data_checked && cached.success) {
+        return event.has_comparison
+          ? cached.data
+          : loadComparisonTransfers(
+              state.season,
+              event.id,
+              cached.data,
+              pauseCollection,
+            );
+      }
       const entries = cached.success
         ? cached.data
         : await standingsRoster(state.season, event, pauseCollection);
-      return hydrateRoster(entries, event.id, pauseCollection);
+      const observed = await hydrateRoster(entries, event.id, pauseCollection);
+      return loadComparisonTransfers(
+        state.season,
+        event.id,
+        observed,
+        pauseCollection,
+      );
     },
   );
   if (stopping()) return;
@@ -360,6 +387,9 @@ export const refreshMatchday = async (
     event,
     new Map(players.map((player) => [player.element, player])),
   );
+  const points = await historicalPlayerPoints(event.id - 1);
+  for (const player of players)
+    points.set(pointKey(player.element, event.id), player.total_points);
   const benchmark = await calculateBenchmarkAsync({
     ...state,
     gw: event.id,
@@ -368,32 +398,35 @@ export const refreshMatchday = async (
     sourceRevision: feedHash,
     finalized: false,
     managers,
-    points: new Map(
-      players.map((player) => [
-        pointKey(player.element, event.id),
-        player.total_points,
-      ]),
-    ),
+    points,
     minimumCohort: 24,
+    minimumTransferCohort: 12,
+    comparisonAtEnd: true,
   });
   benchmark.curve = {
     capturedAt: generatedAt,
     points: rankCurve(managers, event),
   };
   benchmark.matchday = { checked: event.data_checked, players };
-  const savedRows = await prisma.$executeRaw`
+  const savedRows = await prisma.$transaction(async (tx) => {
+    const updated = await tx.$executeRaw`
     INSERT INTO analytics_matchday_benchmarks(season,gw,id,calculation_version,data_checked,feed_hash,payload,roster,updated_at)
     SELECT ${state.season},${event.id},${randomUUID()}::uuid,${CALCULATION_VERSION},${event.data_checked},${feedHash},
       ${JSON.stringify(benchmark)}::jsonb,${event.data_checked ? null : JSON.stringify(roster)}::jsonb,${generatedAt}::timestamptz
     WHERE (SELECT value FROM app_metadata WHERE key='current_season')=${state.season}
     ON CONFLICT(season,gw) DO UPDATE SET id=excluded.id,calculation_version=excluded.calculation_version,
       data_checked=excluded.data_checked,feed_hash=excluded.feed_hash,payload=excluded.payload,
-      roster=CASE WHEN excluded.data_checked OR analytics_matchday_benchmarks.calculation_version<>excluded.calculation_version
+      roster=CASE WHEN excluded.data_checked OR NOT ${event.has_comparison} OR analytics_matchday_benchmarks.calculation_version<>excluded.calculation_version
         THEN excluded.roster ELSE COALESCE(analytics_matchday_benchmarks.roster,excluded.roster) END,
       updated_at=excluded.updated_at
     WHERE analytics_matchday_benchmarks.calculation_version<>excluded.calculation_version OR
-      (NOT analytics_matchday_benchmarks.data_checked AND analytics_matchday_benchmarks.feed_hash<>excluded.feed_hash
+      ((NOT analytics_matchday_benchmarks.data_checked OR NOT ${event.has_comparison})
+      AND (analytics_matchday_benchmarks.feed_hash<>excluded.feed_hash OR NOT ${event.has_comparison})
       AND analytics_matchday_benchmarks.updated_at<excluded.updated_at)`;
+    if (updated)
+      await publishComparisonSnapshot(benchmark, event.data_checked, tx);
+    return updated;
+  });
   if (savedRows)
     console.info(
       JSON.stringify({

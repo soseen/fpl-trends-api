@@ -43,6 +43,7 @@
     "analytics:calibrate": "tsx src/analytics/calibrate.ts",
     "analytics:audit-top10k": "tsx src/analytics/auditTop10k.ts",
     "analytics:follow-top10k": "tsx src/analytics/followTop10k.ts",
+    "analytics:backfill-comparisons": "tsx src/analytics/backfillComparisons.ts",
     "analytics:prune": "tsx src/analytics/retention.ts",
     "contracts:check": "node scripts/generate-analytics-contracts.mjs --check"
   },

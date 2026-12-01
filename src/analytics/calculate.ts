@@ -196,6 +196,8 @@ type BenchmarkInput = {
   }[];
   points: PlayerPoints;
   minimumCohort?: number;
+  minimumTransferCohort?: number;
+  comparisonAtEnd?: boolean;
   checkSquadScores?: boolean;
 };
 function* calculateSteps(
@@ -431,8 +433,10 @@ function* calculateSteps(
         return rank !== null && rank !== undefined && rank > 0 && rank <= max;
       });
     const all = weighted; // Includes late entrants in the population at range end.
-    const top100k = members(100_000),
-      top10k = followed.get(start) ?? members(10_000);
+    const top100k = input.comparisonAtEnd ? sourceGroup(2) : members(100_000),
+      top10k = input.comparisonAtEnd
+        ? sourceGroup(1)
+        : (followed.get(start) ?? members(10_000));
     const buckets = new Map<
       string,
       { stratum: 1 | 2 | 3; score: number; managers: number }
@@ -462,7 +466,8 @@ function* calculateSteps(
       );
       return observed.length >= minimumComplete &&
         sum(observed, (r) => r.weight) >= sum(rows, (r) => r.weight) * 0.5 &&
-        effectiveSampleSize(eligible) >= minimum
+        effectiveSampleSize(eligible) >=
+          (input.minimumTransferCohort ?? minimum)
         ? mean(rows, transferValue, 0)
         : null;
     };

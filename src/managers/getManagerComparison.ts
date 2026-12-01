@@ -230,21 +230,21 @@ export const getManagerComparison = async (
   // pool drives the partial-data flag because it's the larger sample —
   // top-10k transfers data fills in faster (smaller stratum) so it's
   // gated separately but doesn't influence the response-level note.
-  const avgPtsPerTransferActive = gateOnMinimumSample(
-    activeXferAgg.avg,
-    activeXferAgg.with_data,
-    "active",
-  );
-  const avgPtsPerTransferTop100k = gateOnMinimumSample(
-    top100kXferAgg.avg,
-    top100kXferAgg.with_data,
-    "stratum12",
-  );
-  const avgPtsPerTransferTop10k = gateOnMinimumSample(
-    top10kXferAgg.avg,
-    top10kXferAgg.with_data,
-    "stratum1",
-  );
+  const avgPtsPerTransferActive =
+    gateOnMinimumSample(activeXferAgg.avg, activeXferAgg.with_data, "active") ??
+    activeXferAgg.fallback;
+  const avgPtsPerTransferTop100k =
+    gateOnMinimumSample(
+      top100kXferAgg.avg,
+      top100kXferAgg.with_data,
+      "stratum12",
+    ) ?? top100kXferAgg.fallback;
+  const avgPtsPerTransferTop10k =
+    gateOnMinimumSample(
+      top10kXferAgg.avg,
+      top10kXferAgg.with_data,
+      "stratum1",
+    ) ?? top10kXferAgg.fallback;
 
   const userAvgPtsPerTransfer = userXferNet;
 

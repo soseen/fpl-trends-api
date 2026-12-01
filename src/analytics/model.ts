@@ -39,6 +39,15 @@ const meansSchema = z.object({
   top100k: nullable,
   top10k: nullable,
 });
+export const comparisonRangesSchema = z.array(
+  z.object({
+    startGw: z.number().int().min(1).max(38),
+    cohorts: cohortsSchema,
+    transferMeans: meansSchema,
+  }),
+);
+export type ComparisonRange = z.infer<typeof comparisonRangesSchema>[number];
+
 export const exposureSchema = z.object({
   band: z.number().int().min(0).max(9),
   element: z.number().int().positive(),

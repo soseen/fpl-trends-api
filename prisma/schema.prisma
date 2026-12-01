@@ -702,6 +702,17 @@ model analytics_publications {
   @@id([season, gw])
 }
 
+model analytics_comparison_snapshots {
+  season     String   @db.VarChar(10)
+  gw         Int
+  id         String   @db.Uuid
+  payload    Json
+  finalized  Boolean  @default(false)
+  updated_at DateTime @default(now()) @db.Timestamptz(6)
+
+  @@id([season, gw])
+}
+
 model analytics_matchday_benchmarks {
   season              String   @db.VarChar(10)
   gw                  Int

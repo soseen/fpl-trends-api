@@ -67,7 +67,7 @@ const BUDGET_B_WHILE_RUNNING = readEnvInt("MANAGER_BUDGET_B", 5_000, 0);
 const INGEST_SAMPLE_PICKS = readEnvBool("MANAGER_INGEST_SAMPLE_PICKS", true);
 const INGEST_SAMPLE_TRANSFERS = readEnvBool(
   "MANAGER_INGEST_SAMPLE_TRANSFERS",
-  true,
+  false,
 );
 
 // Concurrency within each batch. Combined with the governor's inter-batch

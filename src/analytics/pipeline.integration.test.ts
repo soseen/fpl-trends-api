@@ -103,6 +103,15 @@ void test(
         "utf8",
       ),
     );
+    await admin.query(
+      await fs.readFile(
+        new URL(
+          "../../prisma/migrations/20261201120000_comparison_snapshots/migration.sql",
+          import.meta.url,
+        ),
+        "utf8",
+      ),
+    );
     url.searchParams.set("options", `-c search_path=${schema}`);
     process.env["DATABASE_URL"] = url.toString();
     process.env["ANALYTICS_READ_DATABASE_URL"] = url.toString();
@@ -111,6 +120,7 @@ void test(
     let followupRequests = 0;
     let liveExtra = 0;
     let matchdaySquadReads = 0;
+    let matchdayTransferReads = 0;
     const fpl = http.createServer((req, res) => {
       res.setHeader("Content-Type", "application/json");
       const path = new URL(req.url ?? "/", "http://localhost");
@@ -157,6 +167,8 @@ void test(
       const entry = Number(req.url?.match(/entry\/(\d+)/)?.[1] ?? 1);
       if (entry >= 1_000_000 && req.url?.includes("/picks/"))
         matchdaySquadReads++;
+      if (entry >= 1_000_000 && req.url?.includes("/transfers/"))
+        matchdayTransferReads++;
       if (
         entry >= 10000 &&
         (req.url?.includes("/history/") || req.url?.includes("/transfers/"))
@@ -183,7 +195,7 @@ void test(
         percentile_rank: 1,
         bank: 0,
         value: 1000,
-        event_transfers: 0,
+        event_transfers: entry >= 1_000_000 && gw === 3 ? 1 : 0,
         event_transfers_cost: 0,
         points_on_bench: 0,
       }));
@@ -212,6 +224,19 @@ void test(
         if (transferUnavailable) {
           res.statusCode = 503;
           res.end("{}");
+        } else if (entry >= 1_000_000) {
+          res.end(
+            JSON.stringify([
+              {
+                entry,
+                event: 3,
+                element_in: 2,
+                element_out: 3,
+                element_in_cost: 50,
+                element_out_cost: 50,
+              },
+            ]),
+          );
         } else res.end("[]");
       } else
         res.end(
@@ -1167,6 +1192,8 @@ void test(
           assert.deepEqual(start.sampleCounts, [64, 64, 128]);
           assert.ok(start.matchday);
           const reads = matchdaySquadReads;
+          const transferReads = matchdayTransferReads;
+          assert.equal(transferReads, 256);
           const first = await fetch(base + "/77/analysis?start=2&end=3");
           assert.equal(first.status, 202);
           await first.json();
@@ -1198,6 +1225,7 @@ void test(
           const scored = await loadBenchmarks(2, 3);
           assert.notEqual(scored.revision, initial.revision);
           assert.equal(matchdaySquadReads, reads);
+          assert.equal(matchdayTransferReads, transferReads);
           const average =
             scored.snapshots.get(3)?.ranges[1]?.cohorts.average
               .avg_total_points;
@@ -1218,6 +1246,18 @@ void test(
           const refreshed = await fetch(base + "/77/analysis?start=2&end=3");
           assert.equal(refreshed.status, 200);
           const changed = await refreshed.json();
+          for (const side of ["average", "top100k_average", "top10k_average"]) {
+            assert.equal(
+              Math.round(changed.sections.comparison.data.total_points[side]),
+              29,
+            );
+            assert.equal(
+              Math.round(
+                changed.sections.comparison.data.avg_pts_per_transfer[side],
+              ),
+              5,
+            );
+          }
           assert.equal(
             Math.round(changed.sections.comparison.data.total_points.average),
             29,
@@ -1230,11 +1270,14 @@ void test(
           assert.equal((await loadBenchmarks(2, 3)).revision, scored.revision);
           assert.equal(matchdaySquadReads, reads);
 
+          full.ranges[1]!.cohorts.top10k.avg_total_points = null;
           await publishBenchmark(full);
           assert.equal(
             (await loadBenchmarks(2, 3)).snapshots.get(3)?.matchday,
             undefined,
           );
+          const fromFinal = await readComparison(2, 3);
+          assert.equal(Math.round(fromFinal.top10k.avg_total_points ?? -1), 29);
         },
       );
       await t.test(
@@ -1257,6 +1300,7 @@ void test(
             "analytics_manager_sources",
             "analytics_publications",
             "analytics_matchday_benchmarks",
+            "analytics_comparison_snapshots",
             "manager_summary",
           ])
             assert.equal(

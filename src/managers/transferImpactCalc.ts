@@ -73,6 +73,7 @@ export const sumPointsInWindow = (
 // the detailed Transfer Impact section remains a counterfactual model.
 export type SampleTransferNet = {
   avg: number | null;
+  fallback: number | null;
   with_data: number;
   with_transfers: number;
   stratum_size: number;
@@ -83,12 +84,16 @@ export const sampleAvgPtsPerTransfer = async (
   endGw: number,
   stratumFilter: "active" | "stratum1" | "stratum12",
 ): Promise<SampleTransferNet> => {
-  const { range } = await publishedRange(startGw, endGw);
+  const { range, reference } = await publishedRange(startGw, endGw);
   const side =
     stratumFilter === "stratum1"
       ? "top10k"
       : stratumFilter === "stratum12"
         ? "top100k"
         : "average";
-  return { avg: range.transferMeans[side], ...range.transferCoverage[side] };
+  return {
+    avg: range.transferMeans[side],
+    fallback: reference?.transferMeans[side] ?? null,
+    ...range.transferCoverage[side],
+  };
 };

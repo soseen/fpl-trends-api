@@ -159,9 +159,12 @@ Manager analytics:
 - `manager_pick_elements`: lazy full XV for team-impact endpoints
 - `manager_cumulative`: running manager totals by GW, used for fast range
   subtraction
-- `manager_transfers`: fallback for transfer history stored by older releases
+- `manager_transfers`: retired transfer rows retained for recovery until the
+  storage cleanup
 - `analytics_manager_profiles`: shared personal results across a manager's ranges
 - `analytics_manager_sources`: validated transfer snapshots and pick freshness records
+- `analytics_comparison_snapshots`: small reference values for every range at
+  a published end gameweek
 - `stratum_captain_picks_gw`: pre-aggregated captain rates
 - `stratum_gw_running_stats`: per-stratum running aggregate snapshots
 

@@ -9,15 +9,18 @@ import {
   benchmarkSchema,
   benchmarkSourceSchema,
   CALCULATION_VERSION,
+  comparisonRangesSchema,
   type Benchmark,
 } from "./model.js";
 import { AnalyticsError } from "./errors.js";
+import type { ComparisonSnapshot } from "./comparisonSnapshots.js";
 
 export type BenchmarkContext = {
   season: string;
   bulkRevision: string;
   revision: string;
   snapshots: ReadonlyMap<number, Benchmark>;
+  comparison?: ComparisonSnapshot;
 };
 const context = new AsyncLocalStorage<BenchmarkContext>();
 export const withBenchmarks = <T>(value: BenchmarkContext, run: () => T): T =>
@@ -66,10 +69,21 @@ export const loadBenchmarks = async (
   const { season, bulkRevision } = await seasonState();
   // Published generations are immutable. This single statement captures a
   // consistent set of IDs and payloads, even during concurrent publication.
-  const rows = await prisma.$queryRaw<Array<{ id: string; payload: unknown }>>`
-    SELECT id,payload FROM analytics_serving_benchmarks
-    WHERE season=${season} AND gw BETWEEN ${start} AND ${end} AND calculation_version=${CALCULATION_VERSION} ORDER BY gw
+  const rows = await prisma.$queryRaw<
+    Array<{
+      id: string;
+      gw: number;
+      payload: unknown;
+      comparison_id: string | null;
+      comparison_payload: unknown;
+    }>
+  >`
+    SELECT b.id,b.gw,b.payload,c.id AS comparison_id,c.payload AS comparison_payload
+    FROM analytics_serving_benchmarks b
+    LEFT JOIN analytics_comparison_snapshots c ON c.season=b.season AND c.gw=b.gw AND b.gw=${end}
+    WHERE b.season=${season} AND b.gw BETWEEN ${start} AND ${end} AND b.calculation_version=${CALCULATION_VERSION} ORDER BY b.gw
   `;
+  const reference = rows.find((row) => row.comparison_id);
   const snapshots = new Map<number, Benchmark>();
   for (const row of rows) {
     const snapshot = benchmarkSchema.parse(row.payload);
@@ -80,10 +94,16 @@ export const loadBenchmarks = async (
     bulkRevision,
     revision: createHash("sha256")
       .update(
-        `${CALCULATION_VERSION}:${season}:${bulkRevision}:${rows.map((r) => r.id).join(":")}`,
+        `${CALCULATION_VERSION}:${season}:${bulkRevision}:${rows.map((r) => r.id).join(":")}:${reference?.comparison_id ?? ""}`,
       )
       .digest("hex"),
     snapshots,
+    comparison: reference
+      ? {
+          gw: reference.gw,
+          ranges: comparisonRangesSchema.parse(reference.comparison_payload),
+        }
+      : undefined,
   };
 };
 export const benchmarkFor = async (gw: number): Promise<Benchmark> => {
@@ -96,14 +116,24 @@ export const benchmarkFor = async (gw: number): Promise<Benchmark> => {
   return value;
 };
 export const publishedRange = async (start: number, end: number) => {
-  const snapshot = await benchmarkFor(end);
+  const context = await loadBenchmarks(end, end);
+  const snapshot = context.snapshots.get(end);
+  if (!snapshot)
+    throw new AnalyticsError(
+      "benchmark_unavailable",
+      `The published GW${end} benchmark is not ready yet.`,
+    );
   const range = snapshot.ranges.find((r) => r.startGw === start);
   if (!range)
     throw new AnalyticsError(
       "range_unavailable",
       "This gameweek range is not published yet.",
     );
-  return { snapshot, range };
+  const reference =
+    context.comparison?.gw === end
+      ? context.comparison.ranges.find((row) => row.startGw === start)
+      : undefined;
+  return { snapshot, range, reference };
 };
 export const publishBenchmark = async (
   candidate: Benchmark,

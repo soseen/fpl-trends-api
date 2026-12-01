@@ -10,6 +10,7 @@ import {
   benchmarkSourceSchema,
   benchmarkSchema,
   CALCULATION_VERSION,
+  hasCompleteTransferWindow,
   validSquad,
   type SampleManager,
   type Stratum,
@@ -131,14 +132,13 @@ export const buildBenchmark = async (
           entry_id: number;
           sample_stratum: number;
           sample_page: number | null;
-          has_transfer_history: boolean;
           has_chip_history: boolean;
         }>
       >`
       WITH sample AS (
         SELECT mp.entry_id,mp.sample_stratum,mp.sample_page,row_number() OVER (PARTITION BY mp.sample_stratum ORDER BY md5(mp.entry_id::text || ${season} || ${gw}::text)) AS n
         FROM manager_picks mp WHERE mp.gw=${gw} AND mp.sampled_at_gw=${gw} AND mp.sample_stratum BETWEEN 1 AND 3
-      ) SELECT s.entry_id,s.sample_stratum,s.sample_page,ms.has_transfer_history,ms.has_chip_history FROM sample s JOIN manager_summary ms USING(entry_id)
+      ) SELECT s.entry_id,s.sample_stratum,s.sample_page,ms.has_chip_history FROM sample s JOIN manager_summary ms USING(entry_id)
       WHERE s.n <= (CASE s.sample_stratum WHEN 3 THEN 2 ELSE 1 END) * ${event.finished && event.data_checked ? 10000 : 500}
     `;
       if (roster.length === 0)
@@ -156,7 +156,7 @@ export const buildBenchmark = async (
             result.push(row);
         return result;
       };
-      const [history, picks, captains, transfers, transferSources, players] =
+      const [history, picks, captains, transferSources, players] =
         await Promise.all([
           batched((batch) =>
             tx.manager_history.findMany({
@@ -175,21 +175,6 @@ export const buildBenchmark = async (
               select: { entry_id: true, gw: true, captain_element: true },
             }),
           ),
-          batched(
-            (batch) =>
-              tx.$queryRaw<
-                Array<{
-                  entry_id: number;
-                  gw: number;
-                  in_element: number;
-                  out_element: number;
-                }>
-              >`
-              SELECT t.entry_id,t.gw,t.in_element,t.out_element FROM manager_transfers t
-              WHERE t.entry_id=ANY(${batch}::int[]) AND t.gw<=${gw}
-              AND NOT EXISTS(SELECT 1 FROM analytics_manager_sources s
-                WHERE s.season=${season} AND s.entry_id=t.entry_id AND s.kind='transfers')`,
-          ),
           tx.$queryRaw<
             Array<{ entry_id: number; payload: unknown }>
           >`SELECT entry_id,payload FROM analytics_manager_sources WHERE season=${season} AND entry_id=ANY(${ids}::int[]) AND kind='transfers'`,
@@ -207,7 +192,7 @@ export const buildBenchmark = async (
             facts: [],
             picks: [],
             transfers: [],
-            transfersComplete: r.has_transfer_history,
+            transfersComplete: false,
             chipsComplete: r.has_chip_history,
           },
         ]),
@@ -234,28 +219,29 @@ export const buildBenchmark = async (
           captain: p.is_captain,
           vice: p.is_vice,
         });
-      for (const t of transfers)
-        managers
-          .get(t.entry_id)
-          ?.transfers.push({ gw: t.gw, in: t.in_element, out: t.out_element });
       for (const row of transferSources) {
         const manager = managers.get(row.entry_id);
-        if (manager)
-          manager.transfers = transfersSchema
-            .parse(row.payload)
+        const source = transfersSchema.safeParse(row.payload);
+        if (
+          manager &&
+          source.success &&
+          source.data.every((transfer) => transfer.entry === row.entry_id)
+        ) {
+          manager.transfers = source.data
             .filter((t) => t.event <= gw)
             .map((t) => ({
               gw: t.event,
               in: t.element_in,
               out: t.element_out,
             }));
+          manager.transfersComplete = hasCompleteTransferWindow(manager, 1, gw);
+        }
       }
       // Raw Prisma rows duplicate the normalized replay model. Release them
       // before validating/cloning that model, especially for late-season GWs.
       history.length = 0;
       picks.length = 0;
       captains.length = 0;
-      transfers.length = 0;
       transferSources.length = 0;
       captainMap.clear();
       const eligible = [...managers.values()]

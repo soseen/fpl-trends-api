@@ -45,6 +45,7 @@ const serve = async (req: Request, res: Response): Promise<void> => {
       population: number | null;
       provisional: boolean;
       versions: string[];
+      comparison_id: string | null;
       has_end: boolean;
       payload: unknown;
       revision: string | null;
@@ -58,7 +59,7 @@ const serve = async (req: Request, res: Response): Promise<void> => {
                 (SELECT value FROM app_metadata WHERE key='bulk_data_refresh_version') AS bulk_revision
        )
        SELECT c.*, (SELECT MAX(id) FROM events) AS latest_gw,
-         ${rankedPopulationSql("e")} AS population, v.versions, v.has_end,
+         ${rankedPopulationSql("e")} AS population, v.versions, v.has_end, comparison.id AS comparison_id,
          EXISTS(SELECT 1 FROM events WHERE id BETWEEN $2 AND $3 AND NOT data_checked) AS provisional,
          r.payload, r.revision, r.expires_at>now() AS fresh,
          p.payload AS profile, p.generated_at AS profile_at,
@@ -66,6 +67,7 @@ const serve = async (req: Request, res: Response): Promise<void> => {
          p.generated_at>now()-(CASE WHEN e.data_checked THEN interval '5 minutes' ELSE interval '1 minute' END) AS profile_fresh
        FROM current c
        LEFT JOIN events e ON e.id=$3
+       LEFT JOIN analytics_comparison_snapshots comparison ON comparison.season=c.season AND comparison.gw=$3
        LEFT JOIN analytics_manager_results r ON r.season=c.season AND r.entry_id=$1 AND r.start_gw=$2 AND r.end_gw=$3
        LEFT JOIN analytics_manager_profiles p ON r.payload IS NULL AND p.season=c.season AND p.entry_id=$1
        CROSS JOIN LATERAL (
@@ -96,7 +98,7 @@ const serve = async (req: Request, res: Response): Promise<void> => {
 
   const revision = createHash("sha256")
     .update(
-      `${CALCULATION_VERSION}:${state.season}:${state.bulk_revision ?? "unknown"}:${(state.versions ?? []).join(":")}`,
+      `${CALCULATION_VERSION}:${state.season}:${state.bulk_revision ?? "unknown"}:${(state.versions ?? []).join(":")}:${state.comparison_id ?? ""}`,
     )
     .digest("hex");
   const saved = state.payload ? ReadyAnalysisSchema.parse(state.payload) : null;

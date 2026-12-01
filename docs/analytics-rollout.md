@@ -148,8 +148,18 @@ draw's official scores and picks once and drops the reusable roster.
 `analytics_matchday_benchmarks` holds one mutable result per season and
 gameweek. The loop skips writes for identical feeds. It writes no population
 facts or replay archives and can serve below the 4 GiB full-collector cutoff.
-Missing comparison inputs, including transfers across the reference groups,
-stay unavailable until there is sufficient coverage.
+The matchday roster also provides validated transfer logs and keeps those
+inputs in the live roster while scores are changing. The saved comparison
+contains aggregate points, transfer, hit, bench and chip figures. If a
+historical cohort lacks coverage, these figures can use managers sampled from
+the standings at the selected end gameweek. Existing published figures take
+precedence. Raw points per transfer require observed ordinary transfers in the
+range.
+
+`npm run analytics:backfill-comparisons` builds the compact reference rows for
+checked gameweeks using the retained standings cohorts. Each run skips
+existing finalized reference rows. The warm API reads only the reference
+generation ID until an analysis refresh is due.
 
 The `analytics_serving_benchmarks` view selects the matchday estimate until a
 full finalized benchmark is available. The selected generation participates in
@@ -334,6 +344,19 @@ production snapshots before rollout.
 3. Compare a live scoring change with FPL. Verify that the benchmark generation
    advances for the new player feed and stays stable when the feed is unchanged.
    Confirm that a full finalized publication takes precedence.
+
+### Transfer storage release
+
+1. Apply `20261201120000_comparison_snapshots` and update the optional
+   restricted read role. Deploy before retiring the legacy transfer access
+   paths on the database.
+2. Verify fresh personal transfers and comparison cells for the last five
+   weeks and a historical custom range. Backfill reference comparisons for
+   checked weeks with `npm run analytics:backfill-comparisons`.
+3. Keep `MANAGER_INGEST_SAMPLE_TRANSFERS` disabled for the full sampler when
+   the bounded capture provides comparison coverage. The legacy transfer
+   table can be archived independently of the prepared results. Restore a
+   verified archive before rolling back to code that reads the legacy rows.
 
 ### Progressive My Trends release
 
