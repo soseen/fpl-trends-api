@@ -499,7 +499,6 @@ model manager_transfers {
 
   @@id([entry_id, gw, in_element, out_element])
   @@index([entry_id, gw])
-  @@index([gw])
 }
 
 // Per-(stratum, gw, captain_element, captain_multiplier) pick counts.

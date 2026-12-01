@@ -353,7 +353,9 @@ production snapshots before rollout.
 2. Verify fresh personal transfers and comparison cells for the last five
    weeks and a historical custom range. Backfill reference comparisons for
    checked weeks with `npm run analytics:backfill-comparisons`.
-3. Keep `MANAGER_INGEST_SAMPLE_TRANSFERS` disabled for the full sampler when
+3. Apply `20261201130000_retire_transfer_gw_index` after these checks. It drops
+   the legacy gameweek-only transfer index concurrently.
+4. Keep `MANAGER_INGEST_SAMPLE_TRANSFERS` disabled for the full sampler when
    the bounded capture provides comparison coverage. The legacy transfer
    table can be archived independently of the prepared results. Restore a
    verified archive before rolling back to code that reads the legacy rows.
