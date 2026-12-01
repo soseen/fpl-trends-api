@@ -38,7 +38,8 @@ export const historySchema = z
       z.object({
         season_name: z.string(),
         total_points: integer,
-        rank: positive,
+        // FPL can report zero when a past-season rank is unavailable.
+        rank: count,
       }),
     ),
     chips: z.array(

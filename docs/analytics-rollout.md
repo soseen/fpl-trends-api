@@ -526,9 +526,28 @@ replay data formats are unchanged.
    and benchmark queue. Preserve the release tags and private transfer archive
    together with the recovery instructions.
 
+### Production verification on 1 December 2026
+
+- Available disk increased from 4.28 GiB to 19.18 GiB. The compact table
+  holds 32.26 million picks in 0.87 GiB. The source cache shrank from
+  3.18 GiB to 0.89 GiB after 1.09 million verified duplicate payloads
+  were reduced to freshness records.
+- A 287 MiB private archive and its SHA-256 manifest are under
+  `/home/deploy/fpl-rollback/2026-12-01/`. The archive passed a complete
+  readback of its 37,630,882 transfer rows.
+- The latest benchmark job completed. Production verification found
+  reference values for all 78 played ranges and all 48 comparison cells
+  on mobile and desktop. The three presets returned prepared bundles
+  in 60–123 ms, with a 352 ms p95 over 12 concurrent requests. A first
+  lookup for a new manager reached a full analysis in 2.5 seconds.
+  Two uncached ranges completed in 1.3 and 2.6 seconds.
+- The collector retry on GW12 standings page 9 was traced to an FPL
+  history with an unavailable past-season rank represented as zero.
+  Zero is now accepted for this field.
+
 ### Rollback
 
-A rollback to `my-trends-storage-2026-12-01` uses the compact schema and the
+A rollback to `my-trends-storage-2026-12-01.1` uses the compact schema and the
 tagged frontend release. Run the usual build, compatibility check and PM2
 cutover. The pre-change tag is `my-trends-storage-before-2026-12-01`.
 

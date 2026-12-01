@@ -31,7 +31,12 @@ void test("external schemas preserve repeated transfers and reject malformed his
     event_transfers_cost: 0,
     points_on_bench: 0,
   };
-  const history = { current: [f], past: [], chips: [] };
+  const history = {
+    current: [f],
+    past: [{ season_name: "2025/26", total_points: 0, rank: 0 }],
+    chips: [],
+  };
+  assert.equal(historySchema.parse(history).past[0]?.rank, 0);
   assert.equal(historySchema.parse(history).current[0]?.overall_rank, 0);
   assert.equal(
     historySchema.safeParse({ ...history, current: [f, f] }).success,
