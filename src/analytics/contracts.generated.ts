@@ -406,6 +406,38 @@ export const ManagerTransfersSchema = z.object({
           in_sold_gw: z.union([z.null(), z.number().finite()]),
         }),
       ),
+      free_hit: z.union([
+        z.null(),
+        z.object({
+          regular: z.object({
+            players: z.array(
+              z.object({
+                player_id: z.number().finite(),
+                code: z.number().finite(),
+                web_name: z.string(),
+                team_code: z.number().finite(),
+                element_type: z.number().finite(),
+                points: z.number().finite(),
+              }),
+            ),
+            total: z.number().finite(),
+          }),
+          actual: z.object({
+            players: z.array(
+              z.object({
+                player_id: z.number().finite(),
+                code: z.number().finite(),
+                web_name: z.string(),
+                team_code: z.number().finite(),
+                element_type: z.number().finite(),
+                points: z.number().finite(),
+              }),
+            ),
+            total: z.number().finite(),
+          }),
+          promoted_ids: z.array(z.number().finite()),
+        }),
+      ]),
       gross_net_points: z.number().finite(),
       hits_cost: z.number().finite(),
       combined_net_points: z.number().finite(),

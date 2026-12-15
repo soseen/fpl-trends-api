@@ -69,12 +69,12 @@ const serve = async (req: Request, res: Response): Promise<void> => {
        LEFT JOIN events e ON e.id=$3
        LEFT JOIN analytics_comparison_snapshots comparison ON comparison.season=c.season AND comparison.gw=$3
        LEFT JOIN analytics_manager_results r ON r.season=c.season AND r.entry_id=$1 AND r.start_gw=$2 AND r.end_gw=$3
-       LEFT JOIN analytics_manager_profiles p ON r.payload IS NULL AND p.season=c.season AND p.entry_id=$1
        CROSS JOIN LATERAL (
          SELECT ARRAY_AGG(b.id::text ORDER BY b.gw) AS versions, COALESCE(MAX(b.gw)=$3,false) AS has_end
          FROM analytics_serving_benchmarks b
          WHERE b.season=c.season AND b.gw BETWEEN $2 AND $3 AND b.calculation_version=$4
-       ) v`,
+       ) v
+       LEFT JOIN analytics_manager_profiles p ON (r.payload IS NULL OR NOT v.has_end) AND p.season=c.season AND p.entry_id=$1`,
       [entry, start, end, CALCULATION_VERSION],
     )
   ).rows;
@@ -101,7 +101,11 @@ const serve = async (req: Request, res: Response): Promise<void> => {
       `${CALCULATION_VERSION}:${state.season}:${state.bulk_revision ?? "unknown"}:${(state.versions ?? []).join(":")}:${state.comparison_id ?? ""}`,
     )
     .digest("hex");
-  const saved = state.payload ? ReadyAnalysisSchema.parse(state.payload) : null;
+  // A stored result can predate the current section contracts. Rebuild
+  // incompatible ranges instead of serving stale scores or returning a 500.
+  const saved = state.payload
+    ? ReadyAnalysisSchema.safeParse(state.payload).data
+    : null;
   if (saved) saved.provisional = state.provisional;
   const refresh = req.query["refresh"] === "true";
   res.setHeader("Cache-Control", "no-store");
@@ -133,7 +137,9 @@ const serve = async (req: Request, res: Response): Promise<void> => {
       : null);
   if (ready) ready.provisional = state.provisional;
   const kind =
-    !saved && (!ready || !state.profile_fresh || refresh)
+    !saved &&
+    !(state.payload && state.has_end) &&
+    (!ready || !state.profile_fresh || refresh)
       ? "profile"
       : state.has_end
         ? "manager"

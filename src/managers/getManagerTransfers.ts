@@ -1,3 +1,4 @@
+import { freeHitImpact, type FreeHitImpact } from "./freeHitImpact.js";
 import { prisma } from "../database/client.js";
 import { resolveTransfers, type TransferRow } from "./resolveTransfers.js";
 import { fetchLiveManagerHistory } from "./liveManagerHistory.js";
@@ -44,9 +45,6 @@ export type TransferImpactPlayer = {
   //   Window  = [transfer.gw, lastOwnedGw_of_IN] for normal transfers
   //             (lastOwnedGw = GW before the IN player was next
   //             transferred OUT, or endGw if still owned).
-  //   For Free Hit, the window collapses to [fhGw, fhGw] — FH is a
-  //             one-GW team, evaluated only against that GW.
-  //
   // What's summed:
   //   IN side → SUM of history.points for GWs the player was on the
   //             field (multiplier > 0). Benched GWs contribute 0; the
@@ -72,8 +70,6 @@ export type TransferImpactPlayer = {
   //                                          flag for the "~" UI prefix)
   //             FH GWs INSIDE the window are skipped (FH overrides the
   //             normal squad, so the kept-OUT counterfactual is false).
-  //             For an FH transfer itself, the single FH GW stays in
-  //             the sum.
   points_in_window: number;
   // True when the model treats this player as a non-starter (bench role)
   // in the manager's squad. Used by the UI to render a bench icon next
@@ -109,27 +105,16 @@ export type TransferImpactPair = {
   // before hit cost.
   net_rank_impact: number | null;
   // GW the IN player was later transferred out of the user's squad
-  // (i.e. lastOwnedGw + 1). null when:
-  //   - the IN player is still owned at endGw (no future OUT in the log)
-  //   - the transfer is a Free Hit (the auto-revert next GW is implicit
-  //     and showing "GW t+1" on every FH tile would be noise)
+  // (i.e. lastOwnedGw + 1). Null if there is no later sale.
   in_sold_gw: number | null;
 };
 
-// One per GW in which the manager either made (kept) transfers OR
-// played a chip whose effect we want to surface (currently just bench
-// boost). Chip GWs render with the chip badge in the header.
-//
-// Bench-boost-only GWs (no transfers) carry `bench_boost_points` so
-// the UI can show a purely informational "+X bench points" tile —
-// these points are NOT folded into `combined_net_points` because BB
-// is prepared for, not a transfer effect, and including it would
-// inflate transfer-comparison totals.
+// Free Hits compare two complete lineups and have no transfer pairs.
 export type TransferImpactEvent = {
   gw: number;
   pairs: TransferImpactPair[];
-  // Sum of pairs' net_points (no hit cost subtracted). Useful for the
-  // frontend's "11 - 4 = 7 pts" formula.
+  free_hit: FreeHitImpact | null;
+  // Sum of pair differences or the difference between XI totals.
   gross_net_points: number;
   // Hits cost in raw points (e.g., 4 = one -4 hit, 8 = two). Subtracted
   // from gross to get combined.
@@ -331,9 +316,11 @@ const inPointsInWindow = (
   playerId: number,
   fromGw: number,
   windowEnd: number,
+  fhGws: ReadonlySet<number>,
 ): number => {
   let total = 0;
   for (let gw = fromGw; gw <= windowEnd; gw += 1) {
+    if (fhGws.has(gw)) continue;
     const pts = perRound.get(`${playerId}:${gw}`) ?? 0;
     if (pts === 0) continue;
     const mult = multipliers.get(gw)?.get(playerId) ?? 0;
@@ -351,16 +338,7 @@ const inPointsInWindow = (
 // actual lineup). Dead-bench picks contribute ~0; rotational players
 // get partial credit; true starters get full raw.
 //
-// FH-skip rule: for a NORMAL transfer whose OUT window happens to cover
-// a later FH GW, we skip that FH GW — during a Free Hit the user's
-// normal squad reverts, so the counterfactual "would have started the
-// OUT player" is false by construction (FH XV is active, normal squad
-// is dormant). Counting those FH-GW raw points would double-charge.
-//
-// For the FH transfer ITSELF, the FH-GW is the entire comparison —
-// IN = FH-XI player's score, OUT = displaced normal-squad player's
-// counterfactual score. We detect this case by `fromGw === a FH GW`
-// and keep the GW in the sum.
+// The Free Hit comparison owns the entire chip week on both sides.
 const outPointsInWindow = (
   perRound: Map<string, number>,
   playerId: number,
@@ -370,13 +348,9 @@ const outPointsInWindow = (
   fhGws: ReadonlySet<number>,
 ): number => {
   if (starterRate <= 0) return 0;
-  // Normal-transfer OUT side spans non-FH GWs; FH transfers stay on
-  // their own GW. Either way, the rule is "skip FH GWs that aren't
-  // this transfer's own GW".
-  const skipFh = !fhGws.has(fromGw);
   let total = 0;
   for (let gw = fromGw; gw <= windowEnd; gw += 1) {
-    if (skipFh && fhGws.has(gw)) continue;
+    if (fhGws.has(gw)) continue;
     total += (perRound.get(`${playerId}:${gw}`) ?? 0) * starterRate;
   }
   // Round to keep tile labels and gain pills integer-clean. The few
@@ -395,13 +369,12 @@ const avgOwnershipPctInWindow = (
   playerId: number,
   fromGw: number,
   windowEnd: number,
-  fhGws?: ReadonlySet<number>,
+  fhGws: ReadonlySet<number>,
 ): number | null => {
   let ownershipSum = 0;
   let ownershipCount = 0;
-  const skipFh = fhGws !== undefined && !fhGws.has(fromGw);
   for (let gw = fromGw; gw <= windowEnd; gw += 1) {
-    if (skipFh && fhGws?.has(gw)) continue;
+    if (fhGws.has(gw)) continue;
     const stat = stats.get(playerGwKey(playerId, gw));
     if (!stat) continue;
     const ownership = ownershipPct(stat);
@@ -453,12 +426,6 @@ const buildNextOutGwMap = (
 // points on the OUT side, so dead-bench picks contribute ~0, rotational
 // players get partial credit, and true starters keep full raw.
 //
-// Applied to ALL transfer types (normal, WC, FH). Earlier versions
-// gated this to chip GWs only, with the intent of preserving "Cunha
-// post-sale regret" — but a starter's pre-sale start rate is ~1 so
-// they still surface their full points; the gate only ever spared
-// genuine bench fillers from being correctly zeroed.
-//
 // Captain doubling is collapsed into a binary "did they start?"
 // signal — any positive multiplier counts as 1, consistent with the
 // IN-side rule.
@@ -496,7 +463,7 @@ const buildOutStarterRateMap = (
   return result;
 };
 
-// Free Hit / Wildcard intra-GW chains (e.g. Raya → Pickford → Petrović)
+// Wildcard intra-GW chains (e.g. Raya → Pickford → Petrović)
 // inflate the transfer count and clutter the UI with intermediate states
 // the user never actually committed to. Collapse those GWs to net diffs:
 //   removed = prev XV − current XV   (players actually leaving the squad)
@@ -524,11 +491,9 @@ const collapseChainTransfers = (
   rawInRange: ReadonlyArray<TransferRow>,
   finalXv: FinalXvMap,
   meta: Map<number, FootballerMeta>,
-  fhGws: ReadonlySet<number>,
   wcGws: ReadonlySet<number>,
 ): TransferRow[] => {
-  const collapseGws = new Set<number>([...fhGws, ...wcGws]);
-  if (collapseGws.size === 0) return [...realTransfers];
+  if (wcGws.size === 0) return [...realTransfers];
 
   const byGwReal = new Map<number, TransferRow[]>();
   for (const t of realTransfers) {
@@ -550,7 +515,7 @@ const collapseChainTransfers = (
   const allGws = new Set<number>([...byGwReal.keys(), ...byGwRaw.keys()]);
   for (const gw of allGws) {
     const realForGw = byGwReal.get(gw) ?? [];
-    if (!collapseGws.has(gw)) {
+    if (!wcGws.has(gw)) {
       result.push(...realForGw);
       continue;
     }
@@ -638,12 +603,7 @@ export const getManagerTransfers = async (
   //   3. resolvePicks — full XV per GW. Shared in-flight with the
   //      comparison & team-impact endpoints, so the picks fetches
   //      happen once across the My Trends panel.
-  // We must have final-XV picks for the selected range, but fetching
-  // GW1..endGw from FPL on a cold user blocks the whole My Trends panel
-  // behind dozens of HTTP calls. Use already-persisted older picks when
-  // present (including start-1 for wildcard/free-hit diffing), and fall
-  // back to the global starter-tier signal when historical picks have not
-  // been cached yet.
+  // Keep the main picks request identical across sections for de-duplication.
   const requiredPicksStart = startGw;
   const requiredPicksRange: number[] = [];
   for (let g = requiredPicksStart; g <= endGw; g += 1) {
@@ -659,13 +619,26 @@ export const getManagerTransfers = async (
         ? readPersistedPicks(entryId, 1, startGw - 1)
         : Promise.resolve([]),
     ]);
+  const allFhGws = new Set(
+    history.chips.filter((c) => c.name === "freehit").map((c) => c.event),
+  );
+  // A range beginning with the chip still needs the preceding finalized XV.
+  // Resolve it through the freshness checks even if we have persisted rows.
+  const baseline =
+    startGw > 1 && allFhGws.has(startGw)
+      ? await resolvePicks(entryId, [startGw - 1])
+      : null;
   const resolvedPicks = {
-    picks: [...historicalPicks, ...resolvedRequiredPicks.picks],
-    incomplete: resolvedRequiredPicks.incomplete,
+    picks: [
+      ...historicalPicks.filter((p) => !baseline || p.gw !== startGw - 1),
+      ...(baseline?.picks ?? []),
+      ...resolvedRequiredPicks.picks,
+    ],
+    incomplete: resolvedRequiredPicks.incomplete || !!baseline?.incomplete,
   };
 
   const inRange = resolved.rows.filter(
-    (t: TransferRow) => t.gw >= startGw && t.gw <= endGw,
+    (t: TransferRow) => t.gw >= startGw && t.gw <= endGw && !allFhGws.has(t.gw),
   );
 
   // Build per-GW chip + hits lookup from the FPL history payload.
@@ -693,37 +666,18 @@ export const getManagerTransfers = async (
   const finalXv = buildFinalXvMap(resolvedPicks.picks);
   const multipliers = buildMultiplierMap(resolvedPicks.picks);
 
-  // Ghost filter: a transfer "really happened" iff the IN player ended
-  // up in the user's final XV for that GW. Free-hit / wildcard GWs see
-  // many transfers; only the ones whose IN players survived to the
-  // deadline make it through. As a side-benefit this also drops
-  // intra-GW round-trip (A→B then B→A) since neither A nor B end up in
-  // the final XV.
+  // Exclude intermediate transfers reversed before the deadline.
   const realTransfers = inRange.filter((t) => {
     const xv = finalXv.get(t.gw);
     return xv ? xv.has(t.in_element) : false;
   });
 
-  // Identify Free Hit and Wildcard GWs. FH drives the single-GW window
-  // and the bench-suppress walk-back; WC + FH together drive the
-  // intra-GW chain collapse so the UI shows net diffs (Raya → Petrović)
-  // rather than chains (Raya → Pickford → Petrović).
-  //
-  // `allFhGws` covers the full-season FH set (including beyond endGw),
-  // needed for the next-OUT scan so we can show "Sold in GW X" badges
-  // for sales that happened past the queried range and correctly skip
-  // out-of-range FH GWs (which would falsely register as sales).
   const fhGws = new Set<number>();
   const wcGws = new Set<number>();
   for (const [gw, m] of gwMeta) {
     if (m.chip === "freehit") fhGws.add(gw);
     if (m.chip === "wildcard") wcGws.add(gw);
   }
-  const allFhGws = new Set<number>();
-  for (const c of history.chips ?? []) {
-    if (c.name === "freehit") allFhGws.add(c.event);
-  }
-
   const eventByGw = new Map<number, TransferImpactEvent>();
 
   // Pre-fetch metadata for every player that could appear in display.
@@ -750,13 +704,13 @@ export const getManagerTransfers = async (
     for (const id of finalXv.get(gw) ?? []) widenedIds.add(id);
   }
 
-  const minTransferGw =
-    realTransfers.length > 0
-      ? realTransfers.reduce(
-          (acc, t) => (t.gw < acc ? t.gw : acc),
-          realTransfers[0]!.gw,
-        )
-      : startGw;
+  // Include chips that have no permanent transfers, even before the first sale.
+  const minTransferGw = Math.min(
+    endGw,
+    ...realTransfers.map((t) => t.gw),
+    ...fhGws,
+    ...bbGws,
+  );
 
   const emptyRankContext = {
     user_range_points: 0,
@@ -796,7 +750,7 @@ export const getManagerTransfers = async (
     if (m) m.bench_points = benchPts;
   }
 
-  // Collapse FH/WC intra-GW chains using the prev/curr XV diff — this
+  // Collapse WC intra-GW chains using the prev/curr XV diff — this
   // is what we iterate to build pairs. Normal GWs pass through. The
   // `inRange` raw log (un-ghost-filtered) is consulted for ordering
   // hints so the canonical XV diff doesn't lose its visual order.
@@ -805,7 +759,6 @@ export const getManagerTransfers = async (
     inRange,
     finalXv,
     meta,
-    fhGws,
     wcGws,
   );
 
@@ -814,10 +767,6 @@ export const getManagerTransfers = async (
   // The window-end calc still caps at endGw; the badge does not.
   const nextOutGwMap = buildNextOutGwMap(resolved.rows, allFhGws);
 
-  // Per-OUT-player starter rate, computed for every transfer (normal,
-  // WC, FH). One unified map drives both the points-side scaling and
-  // the rank-side attribution — they previously diverged but the
-  // mathematics is identical.
   const outStarterRateMap = buildOutStarterRateMap(
     displayTransfers,
     multipliers,
@@ -832,15 +781,16 @@ export const getManagerTransfers = async (
       ev = {
         gw,
         pairs: [],
+        free_hit: null,
         gross_net_points: 0,
         hits_cost: m?.hits_cost ?? 0,
         combined_net_points: 0,
-        gross_rank_impact: rankImpactForPoints(rankContext, 0),
+        gross_rank_impact: null,
         hits_rank_impact: rankImpactForPoints(
           rankContext,
           -(m?.hits_cost ?? 0),
         ),
-        combined_rank_impact: rankImpactForPoints(rankContext, 0),
+        combined_rank_impact: null,
         chip: m?.chip ?? null,
         bench_boost_points: m?.chip === "bboost" ? (m.bench_points ?? 0) : null,
       };
@@ -849,27 +799,24 @@ export const getManagerTransfers = async (
     return ev;
   };
 
+  for (const gw of fhGws) {
+    const impact = freeHitImpact(gw, resolvedPicks.picks, meta, perRound);
+    if (!impact) {
+      resolvedPicks.incomplete = true;
+      continue;
+    }
+    const ev = ensureEvent(gw);
+    ev.free_hit = impact;
+    ev.gross_net_points = impact.actual.total - impact.regular.total;
+  }
+
   for (const t of displayTransfers) {
-    const isFh = fhGws.has(t.gw);
     const nextOutGw = nextOutGwMap.get(`${t.in_element}:${t.gw}`);
-    // Symmetric per-pair window: both IN and OUT are evaluated over
-    // [transfer.gw, lastOwnedGw_of_IN]. The pair represents "what
-    // happened while I held the IN player" — once they're sold, the
-    // next pair takes over. Extending OUT past the IN player's tenure
-    // either double-counts chains (Wirtz showing up in both Saka→Wirtz
-    // and Wirtz→Wilson pairs) or leaks (no pair covers the post-sale
-    // gap), and the user-preferred model is "this pair only owes us
-    // the comparison during the IN player's ownership".
-    //
-    // FH GWs inside that window are SKIPPED on the OUT side (FH XV
-    // is the active lineup, normal squad is dormant — the kept-OUT
-    // counterfactual is meaningless). The IN-side skip is implicit
-    // via the multiplier filter (FH XV likely has mult=0 for the
-    // IN player). For a FH transfer ITSELF, the single FH GW is the
-    // entire pair and stays in.
-    const windowEnd = isFh
-      ? t.gw
-      : Math.min(nextOutGw !== undefined ? nextOutGw - 1 : endGw, endGw);
+    // Compare both sides only during the incoming player's ownership.
+    const windowEnd = Math.min(
+      nextOutGw !== undefined ? nextOutGw - 1 : endGw,
+      endGw,
+    );
 
     const inPts = inPointsInWindow(
       perRound,
@@ -877,6 +824,7 @@ export const getManagerTransfers = async (
       t.in_element,
       t.gw,
       windowEnd,
+      allFhGws,
     );
     // OUT-side effective rate — primary signal is the user's pre-sale
     // start rate; for noisy/ambiguous user data we defer to a global
@@ -927,6 +875,7 @@ export const getManagerTransfers = async (
       t.in_element,
       t.gw,
       windowEnd,
+      allFhGws,
     );
     // Ownership averages are context only; transfer rank is point-based.
     const outAvgOwnershipPct = avgOwnershipPctInWindow(
@@ -943,9 +892,11 @@ export const getManagerTransfers = async (
     //   effective = 1          → starter (no indicator)
     const outBenchRole = effectiveRate === 0;
     const outPointsApproximated = effectiveRate > 0 && effectiveRate < 1;
-    const inWindowGws = windowEnd - t.gw + 1;
+    let inWindowGws = 0;
     let inStartedGws = 0;
     for (let g = t.gw; g <= windowEnd; g += 1) {
+      if (allFhGws.has(g)) continue;
+      inWindowGws += 1;
       const mult = multipliers.get(g)?.get(t.in_element) ?? 0;
       if (mult > 0) inStartedGws += 1;
     }
@@ -955,13 +906,6 @@ export const getManagerTransfers = async (
     const inTransferRankImpact = rankImpactForPoints(rankContext, inPts);
     const outTransferRankImpact = rankImpactForPoints(rankContext, -outPts);
     const pairRankImpact = rankImpactForPoints(rankContext, netPoints);
-    // sold_gw is informative only for non-FH transfers (FH auto-reverts
-    // next GW so showing "GW t+1" on every FH tile is noise). Always
-    // shown when the IN player was actually sold, even if the sale was
-    // beyond the user's selected range — a held-then-sold-much-later
-    // player benefits from the badge regardless of the range slider.
-    const inSoldGw = !isFh && nextOutGw !== undefined ? nextOutGw : null;
-
     const pair: TransferImpactPair = {
       player_in: toPlayer(
         t.in_element,
@@ -983,41 +927,24 @@ export const getManagerTransfers = async (
       ),
       net_points: netPoints,
       net_rank_impact: pairRankImpact,
-      in_sold_gw: inSoldGw,
+      in_sold_gw: nextOutGw ?? null,
     };
     const ev = ensureEvent(t.gw);
     ev.pairs.push(pair);
     ev.gross_net_points += pair.net_points;
+  }
+
+  for (const gw of bbGws) ensureEvent(gw);
+  for (const ev of eventByGw.values()) {
     ev.combined_net_points = ev.gross_net_points - ev.hits_cost;
     ev.gross_rank_impact = rankImpactForPoints(
       rankContext,
       ev.gross_net_points,
     );
-    ev.hits_rank_impact = rankImpactForPoints(rankContext, -ev.hits_cost);
     ev.combined_rank_impact = rankImpactForPoints(
       rankContext,
       ev.combined_net_points,
     );
-  }
-
-  // Surface bench-boost-only GWs (no transfers) so the UI can render a
-  // "+X bench points" tile. Other empty events (e.g. a chip GW with no
-  // real transfers — rare) are dropped.
-  for (const gw of fhGws) {
-    // FH always has transfers (it's how you select the FH XV); a FH-only
-    // GW with no displayable pairs would mean every transfer was reverted,
-    // which the ghost filter already handles. Nothing to seed here.
-    void gw;
-  }
-  for (const [gw, m] of gwMeta) {
-    if (m.chip === "bboost" && !eventByGw.has(gw)) {
-      ensureEvent(gw);
-    }
-  }
-  for (const [gw, ev] of eventByGw) {
-    if (ev.pairs.length === 0 && ev.chip !== "bboost") {
-      eventByGw.delete(gw);
-    }
   }
 
   const events = Array.from(eventByGw.values()).sort((a, b) => b.gw - a.gw);
@@ -1051,9 +978,7 @@ export const getManagerTransfers = async (
   // GWs by design, and the "How you compare" table uses that count).
   const totalNet = events.reduce((acc, ev) => acc + ev.combined_net_points, 0);
   const totalRank = rankImpactForPoints(rankContext, totalNet);
-  const transferCount = displayTransfers.filter(
-    (t) => !fhGws.has(t.gw) && !wcGws.has(t.gw),
-  ).length;
+  const transferCount = displayTransfers.filter((t) => !wcGws.has(t.gw)).length;
 
   // FPL's public entry history exposes transfers made and hit cost, but
   // not the exact FT bank at the start of the GW. The authenticated
