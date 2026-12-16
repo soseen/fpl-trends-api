@@ -69,3 +69,50 @@ void it("reports unavailable when neither a complete curve nor a recent sample e
   assert.equal(curve.estimator, null);
   assert.equal(curve.status, "unavailable");
 });
+
+void it("prefers adequately covered standings at normal refresh intervals", async (t) => {
+  replaceMethod(t, prisma.events, "findUnique", () => ({ finished: false }));
+  replaceMethod(t, prisma, "$queryRawUnsafe", () => [
+    { population: 11_350_000 },
+  ]);
+  const { withBenchmarks } = await import("../analytics/store.js");
+  const baseline = [
+    { score: 949, rank: 178253 },
+    { score: 954, rank: 144321 },
+    { score: 958, rank: 119921 },
+    { score: 959, rank: 114508 },
+    { score: 960, rank: 109470 },
+    { score: 964, rank: 91566 },
+    { score: 969, rank: 71747 },
+  ];
+  const standings = {
+    gw: 15,
+    snapshot: {
+      captured_at: new Date(Date.now() - 14 * 60_000),
+      is_final: false,
+      max_rank: 11_350_000,
+      points: baseline,
+    },
+  };
+  const curve = await withBenchmarks(
+    {
+      season: "2026-27",
+      bulkRevision: "1",
+      revision: "test",
+      snapshots: new Map(),
+      standings,
+    },
+    () => overallRankMovementCurve(15),
+  );
+  assert.equal(curve.source, "standings_snapshot");
+  assert.equal(curve.status, "live");
+  assert.ok(curve.estimator);
+  assert.deepEqual(
+    [1, 5, 10].map((delta) => curve.estimator!.impactForExcess(959, delta)),
+    [5413, 29813, 63745],
+  );
+  assert.deepEqual(
+    [-1, -5, -10].map((delta) => curve.estimator!.impactForExcess(959, delta)),
+    [-5038, -22942, -42761],
+  );
+});

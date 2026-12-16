@@ -23,6 +23,7 @@ export const resetManagerAnalytics = async (): Promise<void> => {
     prisma.$executeRaw`DELETE FROM analytics_jobs WHERE season=(SELECT value FROM app_metadata WHERE key='current_season')`,
     prisma.$executeRaw`DELETE FROM analytics_manager_results WHERE season=(SELECT value FROM app_metadata WHERE key='current_season')`,
     prisma.$executeRaw`DELETE FROM analytics_manager_profiles WHERE season=(SELECT value FROM app_metadata WHERE key='current_season')`,
+    prisma.$executeRaw`DELETE FROM analytics_eo_rosters WHERE season=(SELECT value FROM app_metadata WHERE key='current_season')`,
     prisma.$executeRaw`DELETE FROM analytics_matchday_benchmarks WHERE season=(SELECT value FROM app_metadata WHERE key='current_season')`,
     prisma.$executeRaw`DELETE FROM analytics_comparison_snapshots WHERE season=(SELECT value FROM app_metadata WHERE key='current_season')`,
     prisma.$executeRaw`DELETE FROM analytics_manager_sources WHERE season=(SELECT value FROM app_metadata WHERE key='current_season')`,
@@ -50,7 +51,7 @@ export const resetManagerAnalytics = async (): Promise<void> => {
         OR key LIKE 'analytics_sample_population:%'
         OR key LIKE 'analytics_live_sample_revision:%'
         OR key LIKE 'analytics_source_repair:%'
-        OR key = 'analytics_last_collector_success'
+        OR key IN ('analytics_last_collector_success', 'analytics_next_deadline')
       `,
       [...MANAGER_CURSOR_KEYS],
     ),

@@ -1,4 +1,5 @@
-import { createHash, randomUUID } from "node:crypto";
+import { randomUUID } from "node:crypto";
+import { analysisRevision, serveTrialEo } from "./analysisRevision.js";
 import {
   Router,
   type Request,
@@ -45,7 +46,10 @@ const serve = async (req: Request, res: Response): Promise<void> => {
       population: number | null;
       provisional: boolean;
       versions: string[];
+      eo_ids: string[];
       comparison_id: string | null;
+      curve_at: number | null;
+      final_curve: boolean | null;
       has_end: boolean;
       payload: unknown;
       revision: string | null;
@@ -59,23 +63,27 @@ const serve = async (req: Request, res: Response): Promise<void> => {
                 (SELECT value FROM app_metadata WHERE key='bulk_data_refresh_version') AS bulk_revision
        )
        SELECT c.*, (SELECT MAX(id) FROM events) AS latest_gw,
-         ${rankedPopulationSql("e")} AS population, v.versions, v.has_end, comparison.id AS comparison_id,
+         ${rankedPopulationSql("e")} AS population, v.versions, v.eo_ids, v.has_end, comparison.id AS comparison_id,
          EXISTS(SELECT 1 FROM events WHERE id BETWEEN $2 AND $3 AND NOT data_checked) AS provisional,
+         (extract(epoch from rc.captured_at)*1000)::float8 AS curve_at, rc.is_final AS final_curve,
          r.payload, r.revision, r.expires_at>now() AS fresh,
          p.payload AS profile, p.generated_at AS profile_at,
          p.generated_at >= to_timestamp(e.deadline_time_epoch) AND
          p.generated_at>now()-(CASE WHEN e.data_checked THEN interval '5 minutes' ELSE interval '1 minute' END) AS profile_fresh
        FROM current c
        LEFT JOIN events e ON e.id=$3
+       LEFT JOIN overall_rank_curve_snapshots rc ON rc.gw=$3
        LEFT JOIN analytics_comparison_snapshots comparison ON comparison.season=c.season AND comparison.gw=$3
        LEFT JOIN analytics_manager_results r ON r.season=c.season AND r.entry_id=$1 AND r.start_gw=$2 AND r.end_gw=$3
        CROSS JOIN LATERAL (
-         SELECT ARRAY_AGG(b.id::text ORDER BY b.gw) AS versions, COALESCE(MAX(b.gw)=$3,false) AS has_end
+         SELECT ARRAY_AGG(b.id::text ORDER BY b.gw) AS versions,
+                ARRAY_AGG(eo.id::text ORDER BY b.gw) FILTER (WHERE eo.id IS NOT NULL) AS eo_ids, COALESCE(MAX(b.gw)=$3,false) AS has_end
          FROM analytics_serving_benchmarks b
+         LEFT JOIN analytics_eo_snapshots eo ON $5::bool AND eo.season=b.season AND eo.gw=b.gw AND eo.benchmark_id=b.id AND eo.stage IN ('live','checked') AND jsonb_array_length(eo.exposures)>0
          WHERE b.season=c.season AND b.gw BETWEEN $2 AND $3 AND b.calculation_version=$4
        ) v
        LEFT JOIN analytics_manager_profiles p ON (r.payload IS NULL OR NOT v.has_end) AND p.season=c.season AND p.entry_id=$1`,
-      [entry, start, end, CALCULATION_VERSION],
+      [entry, start, end, CALCULATION_VERSION, serveTrialEo()],
     )
   ).rows;
   if (!state?.season) {
@@ -96,11 +104,15 @@ const serve = async (req: Request, res: Response): Promise<void> => {
     return;
   }
 
-  const revision = createHash("sha256")
-    .update(
-      `${CALCULATION_VERSION}:${state.season}:${state.bulk_revision ?? "unknown"}:${(state.versions ?? []).join(":")}:${state.comparison_id ?? ""}`,
-    )
-    .digest("hex");
+  const revision = analysisRevision(
+    state.season,
+    state.bulk_revision ?? "unknown",
+    state.versions ?? [],
+    state.comparison_id,
+    state.curve_at,
+    state.final_curve,
+    state.eo_ids ?? [],
+  );
   // A stored result can predate the current section contracts. Rebuild
   // incompatible ranges instead of serving stale scores or returning a 500.
   const saved = state.payload

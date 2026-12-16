@@ -728,6 +728,38 @@ model analytics_matchday_benchmarks {
   @@id([season, gw])
 }
 
+model analytics_eo_rosters {
+  season    String                   @db.VarChar(10)
+  gw        Int
+  deadline  DateTime                 @db.Timestamptz(6)
+  frozen_at DateTime                 @default(now()) @db.Timestamptz(6)
+  draw      Json
+  live      Json?
+  checked   Json?
+  revision  String                   @db.Uuid
+  attempts  Int                      @default(0)
+  phase     String                   @default("draw")
+  retry_at  DateTime                 @default(now()) @db.Timestamptz(6)
+  snapshots analytics_eo_snapshots[]
+
+  @@id([season, gw])
+}
+
+model analytics_eo_snapshots {
+  season          String               @db.VarChar(10)
+  gw              Int
+  stage           String
+  id              String               @db.Uuid
+  benchmark_id    String               @db.Uuid
+  roster_revision String               @db.Uuid
+  captured_at     DateTime             @default(now()) @db.Timestamptz(6)
+  exposures       Json
+  replay          Json
+  roster          analytics_eo_rosters @relation(fields: [season, gw], references: [season, gw], onDelete: Cascade, onUpdate: NoAction)
+
+  @@id([season, gw, stage])
+}
+
 model analytics_jobs {
   id            String    @id @db.Uuid
   key           String    @unique

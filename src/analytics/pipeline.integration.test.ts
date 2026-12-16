@@ -121,6 +121,15 @@ void test(
         "utf8",
       ),
     );
+    await admin.query(
+      await fs.readFile(
+        new URL(
+          "../../prisma/migrations/20261215140000_eo_sampling/migration.sql",
+          import.meta.url,
+        ),
+        "utf8",
+      ),
+    );
     url.searchParams.set("options", `-c search_path=${schema}`);
     process.env["DATABASE_URL"] = url.toString();
     process.env["ANALYTICS_READ_DATABASE_URL"] = url.toString();
@@ -129,6 +138,7 @@ void test(
     let followupRequests = 0;
     let liveExtra = 0;
     let matchdaySquadReads = 0;
+    let checkedTrialPicks = false;
     let matchdayTransferReads = 0;
     const fpl = http.createServer((req, res) => {
       res.setHeader("Content-Type", "application/json");
@@ -222,7 +232,11 @@ void test(
               is_vice_captain: p.vice,
             })),
             entry_history: {
-              points: 12,
+              event: Number(
+                path.pathname.match(/event\/(\d+)\/picks/)?.[1] ?? 3,
+              ),
+              points:
+                entry >= 2_000_000 && checkedTrialPicks ? 12 + liveExtra : 12,
               total_points: 36,
               rank: 500,
               overall_rank: 5000,
@@ -284,7 +298,7 @@ void test(
       "./managerAnalysis.js"
     );
     const { buildBenchmark } = await import("./buildBenchmark.js");
-    const { readComparison, readExposure } = await import("./readers.js");
+    const { readComparison, readTeamExposure } = await import("./readers.js");
     const app = express();
     app.use("/api/manager", analyticsRouter);
     app.use(analyticsErrorHandler);
@@ -400,8 +414,15 @@ void test(
           await withBenchmarks(before, async () => {
             const comparison = await readComparison(2, 3);
             assert.equal(comparison.top10k.avg_total_points, 25);
-            const exposure = await readExposure(new Map([[3, 1]]), [1], 3, 3);
-            assert.equal(exposure.exposures.get("1:3")?.eo, 2);
+            const exposure = await readTeamExposure(new Map([[3, 1]]), 3, 3);
+            assert.equal(
+              snapshot.exposures.find((r) => r.band === 1 && r.element === 1)
+                ?.eo,
+              2,
+            );
+            // Three managers cannot support a local or overall comparison.
+            assert.equal(exposure.get(3)?.reference.method, "unavailable");
+            assert.equal(exposure.get(3)?.player(1), null);
           });
         },
       );
@@ -585,6 +606,22 @@ void test(
             1,
           );
           assert.ok(result.sections.teamImpact.status === "ready");
+          const impact = result.sections.teamImpact.data;
+          assert.deepEqual(
+            impact.notes.eo_by_gw.map(({ gw, method }) => [gw, method]),
+            [
+              [1, "unavailable"],
+              [2, "unavailable"],
+              [3, "unavailable"],
+            ],
+          );
+          assert.equal(impact.totals.attributed_excess, null);
+          assert.deepEqual(impact.rank_killers, []);
+          assert.ok(
+            impact.players.every(
+              (player) => player.avg_eo === null && player.rank_impact === null,
+            ),
+          );
           assert.equal(
             result.sections.teamImpact.data.players.reduce(
               (s, p) => s + p.points_for_user,
@@ -1304,6 +1341,108 @@ void test(
           assert.equal((await loadBenchmarks(2, 3)).revision, scored.revision);
           assert.equal(matchdaySquadReads, reads);
 
+          const { hydrateEoDraw, publishEoTrial } = await import(
+            "./eoCollector.js"
+          );
+          const { readTeamExposure } = await import("./readers.js");
+          const { randomUUID } = await import("node:crypto");
+          const members = Array.from({ length: 64 }, (_, i) => ({
+            entry: 2_000_000 + i,
+            rank: 120001 + i,
+            page: 2401 + Math.floor(i / 4),
+            source: 4,
+            inclusion: 0.01,
+            holdout: i >= 52,
+          }));
+          const draw = {
+            version: 1,
+            population: 1_000_000,
+            pages: [...new Set(members.map((m) => m.page))],
+            members,
+          };
+          await admin.query(
+            "UPDATE events SET deadline_time_epoch = extract(epoch from now())::int - 600 WHERE id=3",
+          );
+          const testEvent = {
+            id: 3,
+            data_checked: false,
+            ranked_count: 1_000_000,
+            deadline_time_epoch: Math.floor(Date.now() / 1000) - 599,
+          };
+          await admin.query(
+            `INSERT INTO analytics_eo_rosters(season,gw,deadline,frozen_at,draw,revision)
+            VALUES ('2026-27',3,now()-interval '10 minutes',now()-interval '20 minutes',$1,$2)`,
+            [JSON.stringify(draw), randomUUID()],
+          );
+          const beforeTrial = (await loadBenchmarks(2, 3)).revision;
+          await hydrateEoDraw("2026-27", testEvent, () => false);
+          const hydrated = matchdaySquadReads;
+          assert.equal(hydrated - reads, 64);
+          await hydrateEoDraw("2026-27", testEvent, () => false);
+          assert.equal(matchdaySquadReads, hydrated);
+          await publishEoTrial("2026-27", 3);
+          assert.equal((await loadBenchmarks(2, 3)).revision, beforeTrial);
+          const mode = process.env["EO_SAMPLING_MODE"];
+          try {
+            process.env["EO_SAMPLING_MODE"] = "serve";
+            const trial = await loadBenchmarks(2, 3);
+            assert.notEqual(trial.revision, beforeTrial);
+            const comparison = await withBenchmarks(trial, () =>
+              readTeamExposure(new Map([[3, 4]]), 2, 3),
+            );
+            assert.equal(comparison.get(3)?.reference.method, "direct");
+            assert.equal(comparison.get(3)?.player(1)?.eo, 2);
+            const outdated = await fetch(base + "/77/analysis?start=2&end=3");
+            assert.equal((await outdated.json()).stale, true);
+            const newJob = await claimJob(false, "manager");
+            assert.ok(newJob);
+            await prepareManager(newJob);
+            await finishJob(newJob);
+            const current = await fetch(base + "/77/analysis?start=2&end=3");
+            assert.equal((await current.json()).stale, false);
+          } finally {
+            if (mode === undefined) delete process.env["EO_SAMPLING_MODE"];
+            else process.env["EO_SAMPLING_MODE"] = mode;
+          }
+
+          await admin.query(
+            "UPDATE overall_rank_curve_snapshots SET captured_at=captured_at+interval '1 second' WHERE gw=3",
+          );
+          assert.notEqual((await loadBenchmarks(2, 3)).revision, beforeTrial);
+          const curveUpdate = await fetch(base + "/77/analysis?start=2&end=3");
+          assert.equal((await curveUpdate.json()).stale, true);
+          const curveJob = await claimJob(false, "manager");
+          assert.ok(curveJob);
+          await prepareManager(curveJob);
+          await finishJob(curveJob);
+          const newCurve = await fetch(base + "/77/analysis?start=2&end=3");
+          assert.equal((await newCurve.json()).stale, false);
+
+          checkedTrialPicks = true;
+          await admin.query("UPDATE events SET data_checked=true WHERE id=3");
+          await admin.query(
+            `UPDATE analytics_matchday_benchmarks SET id=$1,data_checked=true,
+            payload=jsonb_set(payload,'{matchday,checked}','true') WHERE season='2026-27' AND gw=3`,
+            [randomUUID()],
+          );
+          await hydrateEoDraw(
+            "2026-27",
+            { ...testEvent, data_checked: true },
+            () => false,
+          );
+          assert.equal(matchdaySquadReads, hydrated + 64);
+          await publishEoTrial("2026-27", 3);
+          const checked = await admin.query<{
+            stage: string;
+            coverage: number;
+          }>(`
+            SELECT stage,jsonb_array_length(exposures) AS coverage
+            FROM analytics_eo_snapshots WHERE season='2026-27' AND gw=3 ORDER BY stage`);
+          assert.deepEqual(checked.rows, [
+            { stage: "checked", coverage: 15 },
+            { stage: "first", coverage: 15 },
+            { stage: "live", coverage: 15 },
+          ]);
           full.ranges[1]!.cohorts.top10k.avg_total_points = null;
           await publishBenchmark(full);
           assert.equal(
@@ -1312,6 +1451,44 @@ void test(
           );
           const fromFinal = await readComparison(2, 3);
           assert.equal(Math.round(fromFinal.top10k.avg_total_points ?? -1), 29);
+        },
+      );
+      await t.test(
+        "freezes a checked prior standings page before the deadline",
+        async () => {
+          const { freezeEoDraw } = await import("./eoCollector.js");
+          await admin.query(
+            "UPDATE events SET data_checked=true,ranked_count=50 WHERE id=3",
+          );
+          const priorDeadline = Math.floor(Date.now() / 1000) - 600;
+          const window = [priorDeadline, priorDeadline + 3600].join(":");
+          await admin.query(
+            `INSERT INTO app_metadata(key,value) VALUES ('analytics_next_deadline',$1)
+          ON CONFLICT(key) DO UPDATE SET value=excluded.value`,
+            [window],
+          );
+          const event = {
+            id: 3,
+            data_checked: true,
+            ranked_count: 50,
+            deadline_time_epoch: priorDeadline,
+          };
+          await freezeEoDraw("2026-27", event, () => false);
+          const first = await admin.query<{
+            revision: string;
+            draw: { members: unknown[] };
+          }>("SELECT revision,draw FROM analytics_eo_rosters WHERE gw=4");
+          assert.equal(first.rows.length, 1);
+          assert.equal(first.rows[0]!.draw.members.length, 4);
+          await freezeEoDraw("2026-27", event, () => false);
+          assert.deepEqual(
+            (
+              await admin.query(
+                "SELECT revision,draw FROM analytics_eo_rosters WHERE gw=4",
+              )
+            ).rows,
+            first.rows,
+          );
         },
       );
       await t.test(
@@ -1334,6 +1511,8 @@ void test(
             "analytics_manager_sources",
             "analytics_publications",
             "analytics_matchday_benchmarks",
+            "analytics_eo_rosters",
+            "analytics_eo_snapshots",
             "analytics_comparison_snapshots",
             "manager_summary",
           ])

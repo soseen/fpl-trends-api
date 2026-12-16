@@ -30,6 +30,48 @@ export const effectiveSampleSize = (
     ? (weights * weights) / sum(rows, (r) => r.weight * r.weight)
     : 0;
 };
+export const bandExposures = (
+  band: number,
+  rows: readonly { manager: Pick<SampleManager, "picks">; weight: number }[],
+): Exposure[] => {
+  const exposures: Exposure[] = [];
+  const denominator = sum(rows, (r) => r.weight);
+  if (denominator <= 0) return [];
+  const effectiveN = effectiveSampleSize(rows);
+  const players = new Map<
+    number,
+    { squad: number; eo: number; cap: number; tc: number; intended: number }
+  >();
+  for (const row of rows)
+    for (const pick of row.manager.picks) {
+      const value = players.get(pick.element) ?? {
+        squad: 0,
+        eo: 0,
+        cap: 0,
+        tc: 0,
+        intended: 0,
+      };
+      value.squad += row.weight;
+      value.eo += row.weight * pick.multiplier;
+      if (pick.multiplier === 2) value.cap += row.weight;
+      if (pick.multiplier === 3) value.tc += row.weight;
+      if (pick.captain) value.intended += row.weight;
+      players.set(pick.element, value);
+    }
+  for (const [element, value] of players)
+    exposures.push({
+      band,
+      element,
+      ownership: Math.min(1, value.squad / denominator),
+      eo: Math.min(3, value.eo / denominator),
+      captainRate: Math.min(1, value.cap / denominator),
+      tripleCaptainRate: Math.min(1, value.tc / denominator),
+      intendedCaptainRate: Math.min(1, value.intended / denominator),
+      effectiveSampleSize: effectiveN,
+    });
+  return exposures;
+};
+
 const mean = (
   rows: readonly Weighted[],
   read: (m: SampleManager) => number | null,
@@ -298,40 +340,7 @@ function* calculateSteps(
     const rows = squadRows.filter(
       (r) => band === 0 || pickRankBand(r.facts[gw - 1]?.rank) === band,
     );
-    const denominator = sum(rows, (r) => r.weight);
-    if (denominator <= 0) continue;
-    const effectiveN = effectiveSampleSize(rows);
-    const players = new Map<
-      number,
-      { squad: number; eo: number; cap: number; tc: number; intended: number }
-    >();
-    for (const row of rows)
-      for (const pick of row.manager.picks) {
-        const value = players.get(pick.element) ?? {
-          squad: 0,
-          eo: 0,
-          cap: 0,
-          tc: 0,
-          intended: 0,
-        };
-        value.squad += row.weight;
-        value.eo += row.weight * pick.multiplier;
-        if (pick.multiplier === 2) value.cap += row.weight;
-        if (pick.multiplier === 3) value.tc += row.weight;
-        if (pick.captain) value.intended += row.weight;
-        players.set(pick.element, value);
-      }
-    for (const [element, value] of players)
-      exposures.push({
-        band,
-        element,
-        ownership: Math.min(1, value.squad / denominator),
-        eo: Math.min(3, value.eo / denominator),
-        captainRate: value.cap / denominator,
-        tripleCaptainRate: value.tc / denominator,
-        intendedCaptainRate: value.intended / denominator,
-        effectiveSampleSize: effectiveN,
-      });
+    exposures.push(...bandExposures(band, rows));
   }
   const bonus = (row: SampleManager): number | null =>
     !validSquad(row.picks)

@@ -196,6 +196,7 @@ export const ManagerComparisonSchema = z.object({
 });
 export type ManagerComparison = z.infer<typeof ManagerComparisonSchema>;
 export const TeamImpactSchema = z.object({
+  eo_version: z.literal(1),
   entry_id: z.number().finite(),
   start_gw: z.number().finite(),
   end_gw: z.number().finite(),
@@ -209,7 +210,7 @@ export const TeamImpactSchema = z.object({
         team_code: z.number().finite(),
         element_type: z.number().finite(),
         points_for_user: z.number().finite(),
-        rank_impact: z.number().finite(),
+        rank_impact: z.union([z.null(), z.number().finite()]),
       }),
       def: z.array(
         z.object({
@@ -219,7 +220,7 @@ export const TeamImpactSchema = z.object({
           team_code: z.number().finite(),
           element_type: z.number().finite(),
           points_for_user: z.number().finite(),
-          rank_impact: z.number().finite(),
+          rank_impact: z.union([z.null(), z.number().finite()]),
         }),
       ),
       mid: z.array(
@@ -230,7 +231,7 @@ export const TeamImpactSchema = z.object({
           team_code: z.number().finite(),
           element_type: z.number().finite(),
           points_for_user: z.number().finite(),
-          rank_impact: z.number().finite(),
+          rank_impact: z.union([z.null(), z.number().finite()]),
         }),
       ),
       fwd: z.array(
@@ -241,7 +242,7 @@ export const TeamImpactSchema = z.object({
           team_code: z.number().finite(),
           element_type: z.number().finite(),
           points_for_user: z.number().finite(),
-          rank_impact: z.number().finite(),
+          rank_impact: z.union([z.null(), z.number().finite()]),
         }),
       ),
     }),
@@ -259,18 +260,18 @@ export const TeamImpactSchema = z.object({
       captaincies: z.number().finite(),
       triple_captaincies: z.number().finite(),
       played_count: z.number().finite(),
-      avg_ownership_pct: z.number().finite(),
-      avg_eo_in_stratum: z.number().finite(),
-      rank_impact: z.number().finite(),
+      avg_ownership_pct: z.union([z.null(), z.number().finite()]),
+      avg_eo: z.union([z.null(), z.number().finite()]),
+      rank_impact: z.union([z.null(), z.number().finite()]),
       per_gw: z.array(
         z.object({
           gw: z.number().finite(),
           multiplier: z.number().finite(),
           points: z.number().finite(),
-          ownership_pct: z.number().finite(),
-          eo: z.number().finite(),
-          excess: z.number().finite(),
-          rank_impact_gw: z.number().finite(),
+          ownership_pct: z.union([z.null(), z.number().finite()]),
+          eo: z.union([z.null(), z.number().finite()]),
+          excess: z.union([z.null(), z.number().finite()]),
+          rank_impact_gw: z.union([z.null(), z.number().finite()]),
           had_fixture: z.boolean(),
           matches: z.array(
             z.object({
@@ -306,18 +307,18 @@ export const TeamImpactSchema = z.object({
       captaincies: z.number().finite(),
       triple_captaincies: z.number().finite(),
       played_count: z.number().finite(),
-      avg_ownership_pct: z.number().finite(),
-      avg_eo_in_stratum: z.number().finite(),
-      rank_impact: z.number().finite(),
+      avg_ownership_pct: z.union([z.null(), z.number().finite()]),
+      avg_eo: z.union([z.null(), z.number().finite()]),
+      rank_impact: z.union([z.null(), z.number().finite()]),
       per_gw: z.array(
         z.object({
           gw: z.number().finite(),
           multiplier: z.number().finite(),
           points: z.number().finite(),
-          ownership_pct: z.number().finite(),
-          eo: z.number().finite(),
-          excess: z.number().finite(),
-          rank_impact_gw: z.number().finite(),
+          ownership_pct: z.union([z.null(), z.number().finite()]),
+          eo: z.union([z.null(), z.number().finite()]),
+          excess: z.union([z.null(), z.number().finite()]),
+          rank_impact_gw: z.union([z.null(), z.number().finite()]),
           had_fixture: z.boolean(),
           matches: z.array(
             z.object({
@@ -344,12 +345,29 @@ export const TeamImpactSchema = z.object({
     user_range_points: z.number().finite(),
     stratum_avg_range_points: z.union([z.null(), z.number().finite()]),
     rank_per_point: z.union([z.null(), z.number().finite()]),
-    attributed_excess: z.number().finite(),
+    attributed_excess: z.union([z.null(), z.number().finite()]),
   }),
   notes: z.object({
     incomplete_picks: z.boolean(),
-    fallback_used: z.boolean(),
-    small_sample_gws: z.array(z.number().finite()),
+    eo_by_gw: z.array(
+      z.object({
+        gw: z.number().finite(),
+        method: z.union([
+          z.literal("unavailable"),
+          z.literal("direct"),
+          z.literal("pooled"),
+          z.literal("overall"),
+        ]),
+        min_rank: z.union([z.null(), z.number().finite()]),
+        max_rank: z.union([z.null(), z.number().finite()]),
+        publication: z.union([
+          z.literal("final"),
+          z.literal("live"),
+          z.literal("checked"),
+          z.literal("missing"),
+        ]),
+      }),
+    ),
     rank_curve_source: z.union([
       z.null(),
       z.literal("standings_snapshot"),

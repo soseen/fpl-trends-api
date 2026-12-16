@@ -1,6 +1,7 @@
 import { fetchLiveManagerHistory } from "./liveManagerHistory.js";
-import { readExposure, readCaptainRates } from "../analytics/readers.js";
-import { rankedPopulationSql } from "./rankedPopulation.js";
+import { readTeamExposure } from "../analytics/readers.js";
+import { EO_VERSION } from "../analytics/analysisRevision.js";
+import type { ExposureReference } from "./teamImpactExposure.js";
 import { prisma } from "../database/client.js";
 import { matchdayPlayers } from "../analytics/matchdayPlayers.js";
 import { fetchEntrySummary } from "./fetchManager.js";
@@ -15,7 +16,6 @@ import {
 } from "./rangeStats.js";
 import { pickRankBand, type RankBand } from "./rankBands.js";
 import type { RankMovementEstimator } from "./rankMovement.js";
-import { fetchCaptainRatesInRankBand as fetchWeightedCaptainRatesInRankBand } from "./rankImpact.js";
 import { effectivePointExcess } from "./teamImpactCalc.js";
 
 // ----------------------------------------------------------------------------
@@ -34,7 +34,7 @@ export type TileSlot = {
   team_code: number;
   element_type: number; // 1=GK, 2=DEF, 3=MID, 4=FWD
   points_for_user: number;
-  rank_impact: number; // signed; positive = rank improved
+  rank_impact: number | null; // signed; positive = rank improved
 };
 
 // One played fixture for a (player, gw) pair. Most GWs produce a
@@ -53,10 +53,10 @@ export type PlayerImpactGwBreakdown = {
   gw: number;
   multiplier: number;
   points: number;
-  ownership_pct: number;
-  eo: number;
-  excess: number;
-  rank_impact_gw: number;
+  ownership_pct: number | null;
+  eo: number | null;
+  excess: number | null;
+  rank_impact_gw: number | null;
   // True if the player had a fixture in this GW (i.e. an `history` row
   // exists). False for blank GWs where the player's club didn't play —
   // the frontend renders these as "—" rather than "0" to make the
@@ -92,13 +92,14 @@ export type PlayerImpact = {
   captaincies: number;
   triple_captaincies: number;
   played_count: number;
-  avg_ownership_pct: number;
-  avg_eo_in_stratum: number;
-  rank_impact: number;
+  avg_ownership_pct: number | null;
+  avg_eo: number | null;
+  rank_impact: number | null;
   per_gw: PlayerImpactGwBreakdown[];
 };
 
 export type TeamImpactResponse = {
+  eo_version: typeof EO_VERSION;
   entry_id: number;
   start_gw: number;
   end_gw: number;
@@ -123,12 +124,11 @@ export type TeamImpactResponse = {
     user_range_points: number;
     stratum_avg_range_points: number | null;
     rank_per_point: number | null;
-    attributed_excess: number;
+    attributed_excess: number | null;
   };
   notes: {
     incomplete_picks: boolean;
-    fallback_used: boolean;
-    small_sample_gws: number[];
+    eo_by_gw: ExposureReference[];
     rank_curve_source: RankCurveSource | null;
     rank_curve_status: RankCurveStatus;
     rank_curve_captured_at: string | null;
@@ -139,24 +139,8 @@ export type TeamImpactResponse = {
 // Constants
 // ----------------------------------------------------------------------------
 
-// Mirror of pickStratum() in getRangeRank.ts. Kept inline rather than
-// imported because we don't need cMax here — a user with no stored stratum
-// just falls back to global ownership.
 const STRATUM_A_MAX = 10_000;
 const STRATUM_B_MAX = 100_000;
-
-// EO computed from sample is unstable below this many picks rows for a GW.
-// When triggered we fall back to official ownership plus population-weighted
-// captaincy, avoiding any post-GW rank cohort leakage or sample-density bias.
-const SMALL_SAMPLE_THRESHOLD = 50;
-
-// Rank-band captain samples are intentionally narrower than broad strata:
-// they approximate the "near you" cohort LiveFPL-style when full-XV EO is
-// unavailable. We accept a smaller denominator here because captaincy gives a
-// hard lower bound on active ownership. If this is unavailable, the fallback is
-// the population-weighted full sample rather than the user's end-of-range
-// stratum, because that stratum may itself be the result of the player haul.
-const CAPTAIN_FALLBACK_SAMPLE_THRESHOLD = 10;
 
 // rangeDensityFromCumulative still supplies the display-only comparison
 // average. Its old linear density is no longer used for player attribution.
@@ -206,8 +190,6 @@ const fetchFootballerInfo = async (
 
 type PerGwPlayerStat = {
   total_points: number;
-  selected: number;
-  ranked_count: number;
   // Match events accumulated across all fixtures in this GW (DGWs sum,
   // single GWs are just the one row). Surfaced in the per-player
   // accordion's per-GW breakdown so users can see WHY a player got a
@@ -243,8 +225,6 @@ const fetchPlayerGwStats = async (
       footballer_id: number;
       round: number;
       total_points: number;
-      selected: number;
-      ranked_count: number;
       goals: number;
       assists: number;
       clean_sheets: number;
@@ -260,8 +240,6 @@ const fetchPlayerGwStats = async (
       h.footballer_id,
       h.round,
       SUM(h.total_points)::int AS total_points,
-      MAX(h.selected)::int AS selected,
-      COALESCE(MAX(${rankedPopulationSql("e")}), 0)::int AS ranked_count,
       SUM(h.goals_scored)::int AS goals,
       SUM(h.assists)::int AS assists,
       SUM(h.clean_sheets)::int AS clean_sheets,
@@ -271,7 +249,6 @@ const fetchPlayerGwStats = async (
       SUM(h.bonus)::int AS bonus,
       SUM(h.minutes)::int AS minutes
     FROM history h
-    LEFT JOIN events e ON e.id = h.round
     WHERE h.round BETWEEN $1 AND $2
       AND h.footballer_id = ANY($3::int[])
     GROUP BY h.footballer_id, h.round
@@ -283,8 +260,6 @@ const fetchPlayerGwStats = async (
   for (const r of rows) {
     map.set(`${r.footballer_id}:${r.round}`, {
       total_points: r.total_points,
-      selected: r.selected,
-      ranked_count: r.ranked_count,
       goals: r.goals,
       assists: r.assists,
       clean_sheets: r.clean_sheets,
@@ -317,8 +292,6 @@ const fetchAllPlayerGwStats = async (
       footballer_id: number;
       round: number;
       total_points: number;
-      selected: number;
-      ranked_count: number;
       goals: number;
       assists: number;
       clean_sheets: number;
@@ -334,8 +307,6 @@ const fetchAllPlayerGwStats = async (
       h.footballer_id,
       h.round,
       SUM(h.total_points)::int AS total_points,
-      MAX(h.selected)::int AS selected,
-      COALESCE(MAX(${rankedPopulationSql("e")}), 0)::int AS ranked_count,
       SUM(h.goals_scored)::int AS goals,
       SUM(h.assists)::int AS assists,
       SUM(h.clean_sheets)::int AS clean_sheets,
@@ -345,7 +316,6 @@ const fetchAllPlayerGwStats = async (
       SUM(h.bonus)::int AS bonus,
       SUM(h.minutes)::int AS minutes
     FROM history h
-    LEFT JOIN events e ON e.id = h.round
     WHERE h.round = ANY($1::int[])
     GROUP BY h.footballer_id, h.round
     HAVING SUM(h.total_points) <> 0
@@ -355,8 +325,6 @@ const fetchAllPlayerGwStats = async (
   for (const r of rows) {
     map.set(`${r.footballer_id}:${r.round}`, {
       total_points: r.total_points,
-      selected: r.selected,
-      ranked_count: r.ranked_count,
       goals: r.goals,
       assists: r.assists,
       clean_sheets: r.clean_sheets,
@@ -438,115 +406,6 @@ const fetchPlayerMatches = async (
   return map;
 };
 
-type CaptainRateInfo = {
-  rates: Map<string, { cap_rate: number; tc_rate: number }>;
-  perGwSampleSize: Map<number, number>;
-};
-
-type StratumCaptainAggregate = {
-  gw: number;
-  stratum: 1 | 2 | 3;
-  captain_element: number;
-  captain_multiplier: number;
-  n: number;
-  ranked_count: number;
-};
-
-const stratumPopulation = (stratum: 1 | 2 | 3, rankedCount: number): number => {
-  if (stratum === 1) return Math.min(rankedCount, STRATUM_A_MAX);
-  if (stratum === 2) {
-    return Math.max(Math.min(rankedCount, STRATUM_B_MAX) - STRATUM_A_MAX, 0);
-  }
-  return Math.max(rankedCount - STRATUM_B_MAX, 0);
-};
-
-// A plain union of the samples would heavily over-represent the top 100k:
-// those strata are close to a census while the multi-million-manager tail is
-// sampled. Weight each stratum's captain rate by its real GW population.
-export const populationWeightedCaptainInfo = (
-  rows: ReadonlyArray<StratumCaptainAggregate>,
-): CaptainRateInfo => {
-  const rates = new Map<string, { cap_rate: number; tc_rate: number }>();
-  const perGwSampleSize = new Map<number, number>();
-  const rankedCountByGw = new Map<number, number>();
-  const sampleByGwStratum = new Map<string, number>();
-
-  for (const row of rows) {
-    rankedCountByGw.set(
-      row.gw,
-      Math.max(rankedCountByGw.get(row.gw) ?? 0, row.ranked_count),
-    );
-    const sampleKey = `${row.gw}:${row.stratum}`;
-    sampleByGwStratum.set(
-      sampleKey,
-      (sampleByGwStratum.get(sampleKey) ?? 0) + row.n,
-    );
-  }
-
-  for (const [gw, rankedCount] of rankedCountByGw) {
-    if (rankedCount <= 0) continue;
-    const representedSamples = ([1, 2, 3] as const)
-      .filter((stratum) => stratumPopulation(stratum, rankedCount) > 0)
-      .map((stratum) => sampleByGwStratum.get(`${gw}:${stratum}`) ?? 0);
-    const leastRepresentedSample = Math.min(...representedSamples);
-    if (leastRepresentedSample > 0) {
-      // The weakest represented stratum controls whether this weighted rate
-      // is reliable enough for exposureForPlayerGw's small-sample gate.
-      perGwSampleSize.set(gw, leastRepresentedSample);
-    }
-  }
-
-  for (const row of rows) {
-    if (!perGwSampleSize.has(row.gw) || row.ranked_count <= 0) continue;
-    const sample = sampleByGwStratum.get(`${row.gw}:${row.stratum}`) ?? 0;
-    if (sample <= 0) continue;
-    const population = stratumPopulation(row.stratum, row.ranked_count);
-    if (population <= 0) continue;
-
-    const contribution = (row.n / sample) * (population / row.ranked_count);
-    const key = `${row.captain_element}:${row.gw}`;
-    const existing = rates.get(key) ?? { cap_rate: 0, tc_rate: 0 };
-    if (row.captain_multiplier === 3) {
-      existing.tc_rate += contribution;
-    } else if (row.captain_multiplier === 2) {
-      existing.cap_rate += contribution;
-    }
-    rates.set(key, existing);
-  }
-
-  return { rates, perGwSampleSize };
-};
-
-// Captain / TC rates per (player, gw), optionally within a broad stratum,
-// served by the pre-aggregated `stratum_captain_picks_gw` table (rebuilt at
-// the end of every populateManagers run via `rebuildStratumCaptainPicks`).
-// Passing null returns population-weighted rates across all three strata.
-const fetchCaptainRatesInStratum = async (
-  _stratum: number | null,
-  start: number,
-  end: number,
-): Promise<CaptainRateInfo> =>
-  readCaptainRates(
-    new Map(
-      Array.from(
-        { length: end - start + 1 },
-        (_, i) => [start + i, 0] as const,
-      ),
-    ),
-    start,
-    end,
-  );
-
-type ComparisonRankBand = RankBand | 0;
-
-type PlayerExposure = {
-  ownership_pct: number;
-  eo: number;
-  sample_size: number;
-};
-
-const fetchPlayerExposureInRankBand = readExposure;
-
 // Build the non-linear overall-rank curve plus the display-only stratum
 // average. `rank_per_point` remains in the response for compatibility and is
 // now the exact one-point movement on that curve at the user's total.
@@ -593,12 +452,13 @@ const applyRankMovement = (
   rows: PlayerImpactGwBreakdown[],
   userOverallTotal: number | null,
   estimator: RankMovementEstimator | null,
-): number => {
-  if (userOverallTotal === null || estimator === null) return 0;
+): number | null => {
+  if (userOverallTotal === null || estimator === null) return null;
 
   let cumulativeExcess = 0;
   let previousImpact = 0;
   for (const row of rows.sort((a, b) => a.gw - b.gw)) {
+    if (row.excess === null) return null;
     cumulativeExcess += row.excess;
     const cumulativeImpact = estimator.impactForExcess(
       userOverallTotal,
@@ -790,86 +650,22 @@ const pickStratum = (overallRank: number | null): 1 | 2 | 3 | null => {
   return 3;
 };
 
-const globalOwnershipPct = (stat: PerGwPlayerStat | undefined): number =>
-  stat && stat.ranked_count > 0
-    ? Math.min(stat.selected / stat.ranked_count, 1)
-    : 0;
-
-export const exposureForPlayerGw = (
-  playerId: number,
-  gw: number,
-  stat: PerGwPlayerStat | undefined,
-  exposureInfo: {
-    exposures: Map<string, PlayerExposure>;
-    perGwSampleSize: Map<number, number>;
-  },
-  rankBandCapInfo: {
-    rates: Map<string, { cap_rate: number; tc_rate: number }>;
-    perGwSampleSize: Map<number, number>;
-  },
-  fallbackCapInfo: {
-    rates: Map<string, { cap_rate: number; tc_rate: number }>;
-    perGwSampleSize: Map<number, number>;
-  },
-): { ownershipPct: number; eo: number; usedRankBandExposure: boolean } => {
-  const key = `${playerId}:${gw}`;
-  const exposureSample = exposureInfo.perGwSampleSize.get(gw) ?? 0;
-  if (exposureSample >= SMALL_SAMPLE_THRESHOLD) {
-    const exposure = exposureInfo.exposures.get(key);
-    if (gw === 1) {
-      // Everyone enters GW1 unranked, so ownership must be global rather than
-      // selected from a post-GW outcome band. Keep official ownership as the
-      // anchor and use the weighted sample only for bench/captain adjustment.
-      const ownershipPct = globalOwnershipPct(stat);
-      const multiplierAdjustment = exposure
-        ? exposure.eo - exposure.ownership_pct
-        : 0;
-      return {
-        ownershipPct,
-        eo: Math.max(0, Math.min(3, ownershipPct + multiplierAdjustment)),
-        usedRankBandExposure: true,
-      };
-    }
-    return {
-      ownershipPct: exposure?.ownership_pct ?? 0,
-      eo: exposure?.eo ?? 0,
-      usedRankBandExposure: true,
-    };
+// An incomplete comparison must not turn into a smaller range average.
+export const averageExposure = (
+  rows: readonly Pick<PlayerImpactGwBreakdown, "eo" | "ownership_pct">[],
+) => {
+  let ownership = 0,
+    eo = 0;
+  for (const row of rows) {
+    if (row.eo === null || row.ownership_pct === null)
+      return { avg_ownership_pct: null, avg_eo: null };
+    ownership += row.ownership_pct;
+    eo += row.eo;
   }
-
-  const ownershipPct = globalOwnershipPct(stat);
-  if (gw === 1) {
-    return { ownershipPct, eo: ownershipPct, usedRankBandExposure: false };
-  }
-  const rankBandCap = rankBandCapInfo.rates.get(key);
-  const rankBandCapSample = rankBandCapInfo.perGwSampleSize.get(gw) ?? 0;
-  const fallbackCap = fallbackCapInfo.rates.get(key);
-  const fallbackCapSample = fallbackCapInfo.perGwSampleSize.get(gw) ?? 0;
-  const cap =
-    rankBandCapSample >= CAPTAIN_FALLBACK_SAMPLE_THRESHOLD && rankBandCap
-      ? rankBandCap
-      : fallbackCapSample >= SMALL_SAMPLE_THRESHOLD
-        ? fallbackCap
-        : undefined;
-
-  if (cap) {
-    // If the full-XV exposure sample is too light, we still have reliable
-    // captain/TC rates from `manager_picks`. A manager can only captain the
-    // player if they actively own him, so captain_rate + triple_captain_rate is
-    // a lower bound for cohort ownership. Prefer rank-band captaincy for
-    // "near you" EO, then fall back to the population-weighted sample. Do not
-    // fall back to the user's current/end stratum here: early-season hauls can
-    // create that stratum membership, which would hide their own rank impact.
-    const captainOwnedPct = cap.cap_rate + cap.tc_rate;
-    const activeOwnershipPct = Math.max(ownershipPct, captainOwnedPct);
-    return {
-      ownershipPct: activeOwnershipPct,
-      eo: activeOwnershipPct + cap.cap_rate + 2 * cap.tc_rate,
-      usedRankBandExposure: false,
-    };
-  }
-
-  return { ownershipPct, eo: ownershipPct, usedRankBandExposure: false };
+  return {
+    avg_ownership_pct: rows.length ? ownership / rows.length : null,
+    avg_eo: rows.length ? eo / rows.length : null,
+  };
 };
 
 // ----------------------------------------------------------------------------
@@ -905,6 +701,7 @@ export const getTeamImpact = async (
 
   if (ingestedGws.length === 0) {
     return {
+      eo_version: EO_VERSION,
       entry_id: entryId,
       start_gw: startGw,
       end_gw: endGw,
@@ -919,8 +716,7 @@ export const getTeamImpact = async (
       },
       notes: {
         incomplete_picks: false,
-        fallback_used: true,
-        small_sample_gws: [],
+        eo_by_gw: [],
         rank_curve_source: null,
         rank_curve_status: "unavailable",
         rank_curve_captured_at: null,
@@ -938,11 +734,12 @@ export const getTeamImpact = async (
   const historicalRankByGw = new Map(
     (history.current ?? []).map((event) => [event.event, event.overall_rank]),
   );
-  const comparisonBandByGw = new Map<number, ComparisonRankBand | null>();
-  for (const gw of ingestedGws) {
+  const comparisonBandByGw = new Map<number, RankBand | null>();
+  for (const event of eventsInRange) {
+    const gw = event.event;
     comparisonBandByGw.set(
       gw,
-      gw === 1 ? 0 : pickRankBand(historicalRankByGw.get(gw - 1)),
+      gw === 1 ? null : pickRankBand(historicalRankByGw.get(gw - 1)),
     );
   }
   // Cumulative season total at end_gw is the baseline for each player's
@@ -956,41 +753,19 @@ export const getTeamImpact = async (
   // Element ids the user owned at any GW in the range.
   const elementIds = Array.from(new Set(picks.map((p) => p.element_id)));
 
-  // In parallel: footballer metadata, per-GW player points/ownership,
-  // captain-rate sample data, rank density, and per-fixture match info
-  // (so the frontend can show "vs ARS 2-1" alongside each per-GW row).
-  const [
-    infoMap,
-    statsMap,
-    rankBandCapInfo,
-    fallbackCapInfo,
-    exposureInfo,
-    rankInfo,
-    ownedMatchesMap,
-  ] = await Promise.all([
-    fetchFootballerInfo(elementIds),
-    fetchPlayerGwStats(elementIds, startGw, endGw),
-    fetchWeightedCaptainRatesInRankBand(comparisonBandByGw, startGw, endGw),
-    fetchCaptainRatesInStratum(null, startGw, endGw),
-    fetchPlayerExposureInRankBand(
-      comparisonBandByGw,
-      elementIds,
-      startGw,
-      endGw,
-    ),
-    computeRankInfo(stratum, startGw, endGw, userOverallTotal),
-    fetchPlayerMatches(elementIds, ingestedGws),
-  ]);
+  const [infoMap, statsMap, comparisons, rankInfo, ownedMatchesMap] =
+    await Promise.all([
+      fetchFootballerInfo(elementIds),
+      fetchPlayerGwStats(elementIds, startGw, endGw),
+      readTeamExposure(comparisonBandByGw, startGw, endGw),
+      computeRankInfo(stratum, startGw, endGw, userOverallTotal),
+      fetchPlayerMatches(elementIds, ingestedGws),
+    ]);
 
-  const smallSampleGws = new Set<number>();
-  let fallbackUsed = stratum === null;
-  for (const [gw, n] of exposureInfo.perGwSampleSize.entries()) {
-    if (n < SMALL_SAMPLE_THRESHOLD) smallSampleGws.add(gw);
-  }
-  // GWs we don't have any sample for at all → also treat as small-sample.
-  for (const gw of ingestedGws) {
-    if (!exposureInfo.perGwSampleSize.has(gw)) smallSampleGws.add(gw);
-  }
+  const references = Array.from(comparisons.values(), (c) => c.reference).sort(
+    (a, b) => a.gw - b.gw,
+  );
+  const completeExposure = references.every((r) => r.method !== "unavailable");
 
   // Per-player accumulators.
   type Acc = {
@@ -1001,9 +776,6 @@ export const getTeamImpact = async (
     captaincies: number;
     triple_captaincies: number;
     played_count: number;
-    ownership_sum: number;
-    eo_sum: number;
-    excess_total: number;
     per_gw: PlayerImpactGwBreakdown[];
   };
   const accumulators = new Map<number, Acc>();
@@ -1015,19 +787,11 @@ export const getTeamImpact = async (
 
     const stat = statsMap.get(`${pick.element_id}:${pick.gw}`);
     const points = stat?.total_points ?? 0;
-    const exposure = exposureForPlayerGw(
-      pick.element_id,
-      pick.gw,
-      stat,
-      exposureInfo,
-      rankBandCapInfo,
-      fallbackCapInfo,
-    );
-    const ownershipPct = exposure.ownershipPct;
-    const eo = exposure.eo;
-    if (!exposure.usedRankBandExposure) fallbackUsed = true;
-
-    const excess = effectivePointExcess(pick.multiplier, eo, points);
+    const exposure = comparisons.get(pick.gw)?.player(pick.element_id);
+    const ownershipPct = exposure?.ownership ?? null;
+    const eo = exposure?.eo ?? null;
+    const excess =
+      eo === null ? null : effectivePointExcess(pick.multiplier, eo, points);
 
     let acc = accumulators.get(pick.element_id);
     if (!acc) {
@@ -1039,9 +803,6 @@ export const getTeamImpact = async (
         captaincies: 0,
         triple_captaincies: 0,
         played_count: 0,
-        ownership_sum: 0,
-        eo_sum: 0,
-        excess_total: 0,
         per_gw: [],
       };
       accumulators.set(pick.element_id, acc);
@@ -1055,9 +816,6 @@ export const getTeamImpact = async (
       if (pick.multiplier === 2) acc.captaincies += 1;
       if (pick.multiplier === 3) acc.triple_captaincies += 1;
     }
-    acc.ownership_sum += ownershipPct;
-    acc.eo_sum += eo;
-    acc.excess_total += excess;
     acc.per_gw.push({
       gw: pick.gw,
       multiplier: pick.multiplier,
@@ -1065,7 +823,7 @@ export const getTeamImpact = async (
       ownership_pct: ownershipPct,
       eo,
       excess,
-      rank_impact_gw: 0,
+      rank_impact_gw: null,
       // Missing stat row → no fixture this GW (blank). Anything else
       // (including minutes=0 / suspended / injured) is "had fixture
       // but blanked" — the frontend treats these differently.
@@ -1087,7 +845,6 @@ export const getTeamImpact = async (
   const players: PlayerImpact[] = [];
   for (const acc of accumulators.values()) {
     if (acc.played_count === 0) continue;
-    const denom = acc.per_gw.length || 1;
     const perGw = acc.per_gw.sort((a, b) => a.gw - b.gw);
     const rankImpact = applyRankMovement(
       perGw,
@@ -1106,25 +863,32 @@ export const getTeamImpact = async (
       captaincies: acc.captaincies,
       triple_captaincies: acc.triple_captaincies,
       played_count: acc.played_count,
-      avg_ownership_pct: acc.ownership_sum / denom,
-      avg_eo_in_stratum: acc.eo_sum / denom,
+      ...averageExposure(perGw),
       rank_impact: rankImpact,
       per_gw: perGw,
     });
   }
-  players.sort((a, b) => b.rank_impact - a.rank_impact);
+  players.sort((a, b) => {
+    if (a.rank_impact === null && b.rank_impact === null)
+      return b.points_for_user - a.points_for_user;
+    if (a.rank_impact === null) return 1;
+    if (b.rank_impact === null) return -1;
+    return b.rank_impact - a.rank_impact;
+  });
 
-  const attributedExcess = players.reduce(
-    (acc, p) => acc + p.per_gw.reduce((s, r) => s + r.excess, 0),
-    0,
-  );
+  const attributedExcess = completeExposure
+    ? players.reduce(
+        (acc, p) => acc + p.per_gw.reduce((s, r) => s + (r.excess ?? 0), 0),
+        0,
+      )
+    : null;
 
   // Rank killers: players the user did NOT have in their squad whose net
   // range outcome lifted other managers' totals and dragged the user's rank.
   // We only do this when rank_per_point is computable (otherwise the
   // attribution would always be 0 and the section would be hidden anyway).
   const rankKillers: PlayerImpact[] = [];
-  if (rankInfo.rank_per_point !== null) {
+  if (rankInfo.rank_per_point !== null && completeExposure) {
     // GWs we have picks for. If a GW failed to load we have no idea what
     // the user owned, so we skip it rather than treat every player as
     // un-owned (which would generate a wildly inflated rank-killer list).
@@ -1135,25 +899,9 @@ export const getTeamImpact = async (
     const userOwnedKeys = new Set(picks.map((p) => `${p.element_id}:${p.gw}`));
 
     const allStats = await fetchAllPlayerGwStats(ingestedGws);
-    const allScoringPlayerIds = Array.from(
-      new Set(
-        Array.from(allStats.keys())
-          .map((key) => Number(key.split(":")[0]))
-          .filter((id) => Number.isFinite(id)),
-      ),
-    );
-    const killerExposureInfo = await fetchPlayerExposureInRankBand(
-      comparisonBandByGw,
-      allScoringPlayerIds,
-      startGw,
-      endGw,
-    );
-
     type KillerAcc = {
       excess_total: number;
       raw_points_missed: number;
-      ownership_sum: number;
-      eo_sum: number;
       per_gw: PlayerImpactGwBreakdown[];
     };
     const killerAccs = new Map<number, KillerAcc>();
@@ -1167,19 +915,12 @@ export const getTeamImpact = async (
       if (!gwsWithPicks.has(gw)) continue;
       if (userOwnedKeys.has(`${playerId}:${gw}`)) continue;
 
-      const exposure = exposureForPlayerGw(
-        playerId,
-        gw,
-        stat,
-        killerExposureInfo,
-        rankBandCapInfo,
-        fallbackCapInfo,
-      );
-      const ownershipPct = exposure.ownershipPct;
-      const eo = exposure.eo;
-      if (!exposure.usedRankBandExposure) fallbackUsed = true;
-
-      if (eo === 0) continue;
+      // The live overlay can put zero scores back after the SQL filter.
+      // Keep zero EO for actual scoring weeks in the range average.
+      if (stat.total_points === 0) continue;
+      const exposure = comparisons.get(gw)?.player(playerId);
+      if (!exposure) continue;
+      const { ownership: ownershipPct, eo } = exposure;
 
       const excess = effectivePointExcess(0, eo, stat.total_points);
 
@@ -1188,16 +929,12 @@ export const getTeamImpact = async (
         acc = {
           excess_total: 0,
           raw_points_missed: 0,
-          ownership_sum: 0,
-          eo_sum: 0,
           per_gw: [],
         };
         killerAccs.set(playerId, acc);
       }
       acc.excess_total += excess;
       acc.raw_points_missed += stat.total_points;
-      acc.ownership_sum += ownershipPct;
-      acc.eo_sum += eo;
       acc.per_gw.push({
         gw,
         multiplier: 0,
@@ -1205,7 +942,7 @@ export const getTeamImpact = async (
         ownership_pct: ownershipPct,
         eo,
         excess,
-        rank_impact_gw: 0,
+        rank_impact_gw: null,
         // Rank killers come from `fetchAllPlayerGwStats`, which already
         // filters to non-zero rows that exist in `history` (i.e. the player
         // had a fixture). Negative scores deliberately remain in the range.
@@ -1243,7 +980,7 @@ export const getTeamImpact = async (
       selectFormationXi(
         formationCandidates,
         ([id]) => killerInfoMap.get(id)?.element_type ?? 0,
-      ) ?? allKillersByCost.slice(0, 10);
+      ) ?? formationCandidates.slice(0, 10);
 
     const killerPlayerIds = top.map(([id]) => id);
     const killerMatchesMap = await fetchPlayerMatches(
@@ -1253,7 +990,6 @@ export const getTeamImpact = async (
     for (const [playerId, acc] of top) {
       const info = killerInfoMap.get(playerId);
       if (!info) continue;
-      const denom = acc.per_gw.length || 1;
       const perGw = acc.per_gw
         .map((row) => ({
           ...row,
@@ -1277,8 +1013,7 @@ export const getTeamImpact = async (
         captaincies: 0,
         triple_captaincies: 0,
         played_count: 0,
-        avg_ownership_pct: acc.ownership_sum / denom,
-        avg_eo_in_stratum: acc.eo_sum / denom,
+        ...averageExposure(perGw),
         rank_impact: rankImpact,
         per_gw: perGw,
       });
@@ -1286,6 +1021,7 @@ export const getTeamImpact = async (
   }
 
   return {
+    eo_version: EO_VERSION,
     entry_id: entryId,
     start_gw: startGw,
     end_gw: endGw,
@@ -1300,8 +1036,7 @@ export const getTeamImpact = async (
     },
     notes: {
       incomplete_picks: incomplete,
-      fallback_used: fallbackUsed,
-      small_sample_gws: Array.from(smallSampleGws).sort((a, b) => a - b),
+      eo_by_gw: references,
       rank_curve_source: rankInfo.curve_source,
       rank_curve_status: rankInfo.curve_status,
       rank_curve_captured_at: rankInfo.curve_captured_at,

@@ -1,5 +1,6 @@
 import type { ComparisonCohorts } from "../managers/comparisonCohorts.js";
 import type { CaptainRateInfo } from "../managers/rankImpact.js";
+import { teamImpactExposure } from "../managers/teamImpactExposure.js";
 import type { RankBand } from "../managers/rankBands.js";
 import { loadBenchmarks, publishedRange } from "./store.js";
 import type { Cohort } from "./model.js";
@@ -91,31 +92,29 @@ export const readCaptainRates = async (
   }
   return { rates, perGwSampleSize };
 };
-export const readExposure = async (
-  bands: ReadonlyMap<number, RankBand | 0 | null>,
-  ids: readonly number[],
+export const readTeamExposure = async (
+  bands: ReadonlyMap<number, RankBand | null>,
   start: number,
   end: number,
 ) => {
-  const context = await loadBenchmarks(start, end),
-    wanted = new Set(ids);
-  const exposures = new Map<
-      string,
-      { ownership_pct: number; eo: number; sample_size: number }
-    >(),
-    perGwSampleSize = new Map<number, number>();
-  for (let gw = start; gw <= end; gw++)
-    for (const row of context.snapshots.get(gw)?.exposures ?? []) {
-      if (bands.get(gw) !== row.band) continue;
-      perGwSampleSize.set(gw, row.effectiveSampleSize);
-      if (wanted.has(row.element))
-        exposures.set(`${row.element}:${gw}`, {
-          ownership_pct: row.ownership,
-          eo: row.eo,
-          sample_size: row.effectiveSampleSize,
-        });
-    }
-  return { exposures, perGwSampleSize };
+  const { snapshots, eoTrial } = await loadBenchmarks(start, end);
+  return new Map(
+    Array.from(bands, ([gw, band]) => {
+      const benchmark = snapshots.get(gw);
+      const measured = eoTrial?.get(gw);
+      if (!benchmark || !measured)
+        return [gw, teamImpactExposure(gw, band, benchmark)] as const;
+      const measuredBands = new Set(measured.map((r) => r.band));
+      const exposures = [
+        ...benchmark.exposures.filter((r) => !measuredBands.has(r.band)),
+        ...measured,
+      ];
+      return [
+        gw,
+        teamImpactExposure(gw, band, { ...benchmark, exposures }),
+      ] as const;
+    }),
+  );
 };
 export const readTop10kCaptain = async (
   start: number,

@@ -1,5 +1,6 @@
 import { AsyncLocalStorage } from "node:async_hooks";
-import { createHash, randomUUID } from "node:crypto";
+import { randomUUID } from "node:crypto";
+import { analysisRevision, serveTrialEo } from "./analysisRevision.js";
 import { z } from "zod";
 import type { Prisma } from "@prisma/client";
 import { gzip } from "node:zlib";
@@ -7,6 +8,8 @@ import { promisify } from "node:util";
 import { prisma } from "../database/client.js";
 import {
   benchmarkSchema,
+  exposureSchema,
+  type Exposure,
   benchmarkSourceSchema,
   CALCULATION_VERSION,
   comparisonRangesSchema,
@@ -21,6 +24,16 @@ export type BenchmarkContext = {
   revision: string;
   snapshots: ReadonlyMap<number, Benchmark>;
   comparison?: ComparisonSnapshot;
+  eoTrial?: ReadonlyMap<number, Exposure[]>;
+  standings?: {
+    gw: number;
+    snapshot: {
+      captured_at: Date;
+      is_final: boolean;
+      max_rank: number;
+      points: { score: number; rank: number }[];
+    } | null;
+  };
 };
 const context = new AsyncLocalStorage<BenchmarkContext>();
 export const withBenchmarks = <T>(value: BenchmarkContext, run: () => T): T =>
@@ -76,29 +89,61 @@ export const loadBenchmarks = async (
       payload: unknown;
       comparison_id: string | null;
       comparison_payload: unknown;
+      eo_id: string | null;
+      eo_exposures: unknown;
+      curve_at: number | null;
+      final_curve: boolean | null;
+      max_rank: number | null;
+      milestones: { score: number; rank: number }[] | null;
     }>
   >`
-    SELECT b.id,b.gw,b.payload,c.id AS comparison_id,c.payload AS comparison_payload
+    SELECT b.id,b.gw,b.payload,c.id AS comparison_id,c.payload AS comparison_payload,
+      eo.id AS eo_id, eo.exposures AS eo_exposures,
+      (extract(epoch from rc.captured_at)*1000)::float8 AS curve_at, rc.is_final AS final_curve, rc.max_rank,
+      (SELECT jsonb_agg(jsonb_build_object('score',p.score,'rank',p.rank) ORDER BY p.score)
+       FROM overall_rank_curve_points p WHERE p.gw=rc.gw) AS milestones
     FROM analytics_serving_benchmarks b
+    LEFT JOIN analytics_eo_snapshots eo ON ${serveTrialEo()} AND eo.season=b.season AND eo.gw=b.gw AND eo.benchmark_id=b.id AND eo.stage IN ('live','checked') AND jsonb_array_length(eo.exposures)>0
+    LEFT JOIN overall_rank_curve_snapshots rc ON rc.gw=b.gw AND b.gw=${end}
     LEFT JOIN analytics_comparison_snapshots c ON c.season=b.season AND c.gw=b.gw AND b.gw=${end}
     WHERE b.season=${season} AND b.gw BETWEEN ${start} AND ${end} AND b.calculation_version=${CALCULATION_VERSION} ORDER BY b.gw
   `;
-  const reference = rows.find((row) => row.comparison_id);
+  const reference = rows.find((row) => row.gw === end);
   const snapshots = new Map<number, Benchmark>();
+  const eoTrial = new Map<number, Exposure[]>();
   for (const row of rows) {
     const snapshot = benchmarkSchema.parse(row.payload);
     snapshots.set(snapshot.gw, snapshot);
+    if (row.eo_id)
+      eoTrial.set(snapshot.gw, z.array(exposureSchema).parse(row.eo_exposures));
   }
   return {
     season,
     bulkRevision,
-    revision: createHash("sha256")
-      .update(
-        `${CALCULATION_VERSION}:${season}:${bulkRevision}:${rows.map((r) => r.id).join(":")}:${reference?.comparison_id ?? ""}`,
-      )
-      .digest("hex"),
+    revision: analysisRevision(
+      season,
+      bulkRevision,
+      rows.map((r) => r.id),
+      reference?.comparison_id,
+      reference?.curve_at,
+      reference?.final_curve,
+      rows.flatMap((row) => (row.eo_id ? [row.eo_id] : [])),
+    ),
+    standings: {
+      gw: end,
+      snapshot:
+        reference?.curve_at && reference.max_rank && reference.milestones
+          ? {
+              captured_at: new Date(reference.curve_at),
+              is_final: !!reference.final_curve,
+              max_rank: reference.max_rank,
+              points: reference.milestones,
+            }
+          : null,
+    },
     snapshots,
-    comparison: reference
+    eoTrial,
+    comparison: reference?.comparison_id
       ? {
           gw: reference.gw,
           ranges: comparisonRangesSchema.parse(reference.comparison_payload),

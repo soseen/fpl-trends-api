@@ -1,3 +1,4 @@
+import { LIVE_CURVE_MAX_AGE_MS } from "../analytics/analysisRevision.js";
 import {
   publishedRange,
   benchmarkFor,
@@ -182,27 +183,28 @@ export type RankMovementCurve = {
   capturedAt: Date | null;
 };
 
-const LIVE_SNAPSHOT_STALE_AFTER_MS = 45 * 60 * 1000;
 export const overallRankMovementCurve = async (
   endGw: number,
 ): Promise<RankMovementCurve> => {
-  const matchday = currentBenchmarks()?.snapshots.get(endGw)?.matchday;
+  const pinned = currentBenchmarks()?.standings;
   const [snapshot, event, population] = await Promise.all([
-    prisma.overall_rank_curve_snapshots.findUnique({
-      where: { gw: endGw },
-      include: { points: { orderBy: { score: "asc" } } },
-    }),
+    pinned?.gw === endGw
+      ? pinned.snapshot
+      : prisma.overall_rank_curve_snapshots.findUnique({
+          where: { gw: endGw },
+          include: { points: { orderBy: { score: "asc" } } },
+        }),
     prisma.events.findUnique({
       where: { id: endGw },
       select: { finished: true, data_checked: true, is_current: true },
     }),
     rankedCountForGw(endGw),
   ]);
+  // Standings and score come from the same pages. A matchday sample
+  // should only replace them after the live freshness window expires.
+  let fallback: RankMovementCurve | undefined;
   if (
     snapshot &&
-    (snapshot.is_final ||
-      !matchday ||
-      Date.now() - snapshot.captured_at.getTime() < 180_000) &&
     snapshot.max_rank >=
       Math.floor((population ?? Number.MAX_SAFE_INTEGER) * 0.9)
   ) {
@@ -210,10 +212,8 @@ export const overallRankMovementCurve = async (
     if (estimator) {
       const stale =
         !snapshot.is_final &&
-        !event?.finished &&
-        Date.now() - snapshot.captured_at.getTime() >
-          LIVE_SNAPSHOT_STALE_AFTER_MS;
-      return {
+        Date.now() - snapshot.captured_at.getTime() > LIVE_CURVE_MAX_AGE_MS;
+      const result: RankMovementCurve = {
         estimator,
         source: "standings_snapshot",
         status: snapshot.is_final
@@ -225,6 +225,8 @@ export const overallRankMovementCurve = async (
               : "live",
         capturedAt: snapshot.captured_at,
       };
+      if (!stale) return result;
+      fallback = result;
     }
   }
   // Both publishers attach a curve to their snapshot, so reads never
@@ -233,25 +235,36 @@ export const overallRankMovementCurve = async (
     const benchmark = await benchmarkFor(endGw);
     if ((benchmark.finalized || benchmark.matchday) && benchmark.curve) {
       const estimator = createRankMovementEstimator(benchmark.curve.points);
-      if (estimator)
+      const capturedAt = new Date(benchmark.curve.capturedAt);
+      const stale =
+        !benchmark.finalized &&
+        !benchmark.matchday?.checked &&
+        Date.now() - capturedAt.getTime() > LIVE_CURVE_MAX_AGE_MS;
+      if (estimator && (!stale || !fallback))
         return {
           estimator,
           source: benchmark.finalized
             ? "final_manager_sample"
             : "recent_manager_sample",
-          status: benchmark.finalized ? "final" : "provisional",
-          capturedAt: new Date(benchmark.curve.capturedAt),
+          status: benchmark.finalized
+            ? "final"
+            : stale
+              ? "stale"
+              : "provisional",
+          capturedAt,
         };
     }
   } catch {
     /* Missing publication is an explicit unavailable estimate. */
   }
-  return {
-    estimator: null,
-    source: null,
-    status: "unavailable",
-    capturedAt: null,
-  };
+  return (
+    fallback ?? {
+      estimator: null,
+      source: null,
+      status: "unavailable",
+      capturedAt: null,
+    }
+  );
 };
 
 export const overallRankMovementEstimator = async (

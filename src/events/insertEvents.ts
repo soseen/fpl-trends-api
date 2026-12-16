@@ -22,6 +22,21 @@ export const insertEvents = async () => {
       });
     }
 
+    // Future events are deliberately absent from the playable range. Keep
+    // just the next deadline so EO sampling can close before scoring starts.
+    const current = rawData.events.find((event) => event.is_current);
+    const next = rawData.events.find((event) => event.is_next);
+    const key = "analytics_next_deadline";
+    const value =
+      current && next && next.id === current.id + 1
+        ? [current.deadline_time_epoch, next.deadline_time_epoch].join(":")
+        : "";
+    await prisma.app_metadata.upsert({
+      where: { key },
+      update: { value },
+      create: { key, value },
+    });
+
     for (const event of rawData.events) {
       if (!event.finished && !event.is_current) break;
       await prisma.events.upsert({

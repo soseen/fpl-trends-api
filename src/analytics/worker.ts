@@ -10,6 +10,7 @@ import { maintainAnalytics } from "./maintenance.js";
 import { statfsSync } from "node:fs";
 import { fplBackoffRemaining } from "../managers/fplBackoff.js";
 import { refreshMatchday } from "./matchday.js";
+import { eoSamplingEnabled, refreshEoSampling } from "./eoCollector.js";
 
 export const runOneJob = async (lane: JobLane = "all"): Promise<boolean> => {
   const job = await claimJob(fplBackoffRemaining() > 0, lane);
@@ -104,15 +105,18 @@ if (
       throw error;
     }
   };
-  const runMatchday = async (): Promise<void> => {
+  const poll = async (
+    task: (stop: () => boolean) => Promise<void>,
+    failure: string,
+  ): Promise<void> => {
     while (!stopping) {
       const nextPoll = Date.now() + 60_000;
       try {
-        await refreshMatchday(() => stopping);
+        await task(() => stopping);
       } catch (error) {
         console.warn(
           JSON.stringify({
-            event: "analytics_matchday_refresh_failed",
+            event: failure,
             cause: error instanceof Error ? error.message : String(error),
           }),
         );
@@ -128,7 +132,10 @@ if (
         run("benchmark"),
         run("manager"),
         run("profile"),
-        runMatchday(),
+        poll(refreshMatchday, "analytics_matchday_refresh_failed"),
+        ...(eoSamplingEnabled()
+          ? [poll(refreshEoSampling, "eo_refresh_failed")]
+          : []),
       ]);
       for (const result of results)
         if (result.status === "rejected") throw result.reason;
