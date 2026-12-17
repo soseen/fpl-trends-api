@@ -12,7 +12,10 @@ import { getFixturesData } from "../fetch.js";
 import { fetchFootballers } from "../footballers/fetchFootballers.js";
 import type { Footballer } from "../footballers/types.js";
 import { enrichArchive } from "../nonPenalty/enrichArchive.js";
-import { enrichHistoryPast } from "../nonPenalty/historyPast.js";
+import {
+  enrichHistoryPast,
+  historyPastHasExpectedData,
+} from "../nonPenalty/historyPast.js";
 import {
   getDeepCoveredSeasons,
   getPenaltyRecordMap,
@@ -42,13 +45,7 @@ const historyPastSeasons = (footballers: unknown): Set<string> => {
   const result = new Set<string>();
   for (const footballer of asRows(footballers)) {
     for (const row of asRows(footballer["history_past"])) {
-      const expectedGoals = Number(row["expected_goals"] ?? 0);
-      const expectedGoalInvolvements = Number(
-        row["expected_goal_involvements"] ?? 0,
-      );
-      if (expectedGoals <= 0 && expectedGoalInvolvements <= 0) {
-        continue;
-      }
+      if (!historyPastHasExpectedData(row)) continue;
       const season = normalizeSeasonLabel(row["season_name"]);
       if (!season) {
         throw new Error(

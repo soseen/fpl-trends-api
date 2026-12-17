@@ -21,6 +21,10 @@ export type EnrichedHistoryPast = HistoryPastSource & {
   non_penalty_expected_goal_involvements_per_90: number;
 };
 
+export const historyPastHasExpectedData = (row: HistoryPastSource): boolean =>
+  Number(row.expected_goals ?? 0) > 0 ||
+  Number(row.expected_goal_involvements ?? 0) > 0;
+
 export const enrichHistoryPast = (
   row: HistoryPastSource,
   playerCode: number,
@@ -37,9 +41,7 @@ export const enrichHistoryPast = (
   // existed. A non-zero source value proves the season contains real data;
   // once one player proves it, the deep-coverage ledger covers every player.
   const hasExpectedData =
-    deepCoveredSeasons.has(season) ||
-    Number(row.expected_goals ?? 0) > 0 ||
-    Number(row.expected_goal_involvements ?? 0) > 0;
+    deepCoveredSeasons.has(season) || historyPastHasExpectedData(row);
   if (hasExpectedData && !deepCoveredSeasons.has(season)) {
     throw new Error(
       `[nonPenalty] Missing full penalty-event coverage for history_past ${season}, player ${playerCode}. Run backfill-non-penalty first.`,

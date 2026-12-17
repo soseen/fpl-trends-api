@@ -212,15 +212,27 @@ ADMIN_TOKEN="dev-token-$(openssl rand -hex 16)"
 # ALLOWED_ORIGINS="https://fpltrends.live,https://www.fpltrends.live"
 EOF
 
-# 5. Apply schema + initial data load (~3 min)
+# 5. Generate the client, apply migrations, and seed official FPL data
 npm run bootstrap
 ```
 
 ### Running
 
 ```bash
-npm run dev          # tsx with hot reload, port 3000
+npm run dev          # API on PORT (3000 by default)
+npm run analytics:worker  # in a second terminal for My Trends
 ```
+
+Use `npm.cmd` in PowerShell if execution policy blocks `npm.ps1`. On Windows,
+stop the API and worker before running `bootstrap` so Prisma can replace its
+generated DLL. On a migrated database with the Prisma client already generated,
+`npm run populate -- --seed-penalty-history` can finish a first import and skips
+historical penalty seasons with complete coverage. If port 3000 is occupied,
+set `PORT` in the API `.env` and update the frontend's `API_BASE_URL`.
+
+For UI development, the worker can prepare matchday benchmarks from public FPL
+data. Check `latest_gw` and `matchday_gws` at `/api/health/ready` as they fill in.
+That endpoint's HTTP readiness status requires the full collector publications.
 
 ### Other useful commands
 

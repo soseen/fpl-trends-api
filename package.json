@@ -8,7 +8,7 @@
     "start": "node dist/server.js",
     "dev": "tsx src/server.ts",
     "build": "prisma generate && tsc",
-    "bootstrap": "prisma generate && tsc && npm run migrate && npm run populate",
+    "bootstrap": "prisma generate && tsc && npm run migrate && npm run populate -- --seed-penalty-history",
     "deploy": "git pull && npm install && npm run migrate && node scripts/compact-manager-storage.mjs verify && npm run build && pm2 startOrReload ops/ecosystem.config.cjs --update-env && (npm run kill-populate || true)",
     "typecheck": "tsc --noEmit",
     "lint": "eslint src/",

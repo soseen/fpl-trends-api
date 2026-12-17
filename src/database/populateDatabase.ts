@@ -25,11 +25,15 @@ import { getFixturesData } from "../fetch.js";
 import type { BootstrapStaticData } from "../bootstrapStatic/types.js";
 import type { Footballer } from "../footballers/types.js";
 import { syncPenaltyFeed } from "../penalties/syncPenaltyFeed.js";
+import { normalizeSeasonLabel } from "../penalties/premierLeagueFeed.js";
 import {
   getDeepCoveredSeasons,
   getPlayerSeasonPenaltyTotals,
 } from "../penalties/ledger.js";
-import { enrichHistoryPast } from "../nonPenalty/historyPast.js";
+import {
+  enrichHistoryPast,
+  historyPastHasExpectedData,
+} from "../nonPenalty/historyPast.js";
 
 const DATA_REFRESH_VERSION_KEY = "bulk_data_refresh_version";
 
@@ -111,7 +115,32 @@ const assertBulkPublicationFresh = async ({
   );
 };
 
-const populateDatabaseUnlocked = async () => {
+const seedHistoricalPenalties = async (
+  footballers: Record<string, Footballer>,
+  coveredSeasons: Set<string>,
+): Promise<void> => {
+  const missingSeasons = new Set<string>();
+  for (const footballer of Object.values(footballers)) {
+    for (const history of footballer.history_past ?? []) {
+      if (!historyPastHasExpectedData(history)) continue;
+      const season = normalizeSeasonLabel(history.season_name);
+      if (!season) {
+        throw new Error(
+          `Invalid history_past season label: ${history.season_name}`,
+        );
+      }
+      if (!coveredSeasons.has(season)) missingSeasons.add(season);
+    }
+  }
+  for (const season of [...missingSeasons].sort()) {
+    console.info(
+      `[populateDatabase] Fetching complete ${season} penalty events...`,
+    );
+    await syncPenaltyFeed({ season, finalSeason: true, deep: true });
+  }
+};
+
+const populateDatabaseUnlocked = async (seedPenaltyHistory: boolean) => {
   try {
     // 1. Fetch bootstrap data first (needed for season detection)
     console.info("Fetching Bootstrap Static...");
@@ -187,6 +216,9 @@ const populateDatabaseUnlocked = async () => {
         (event) => event.finished && event.data_checked,
       ),
     });
+    if (seedPenaltyHistory) {
+      await seedHistoricalPenalties(footballers, await getDeepCoveredSeasons());
+    }
     const [penaltyTotals, deepCoveredSeasons] = await Promise.all([
       getPlayerSeasonPenaltyTotals(),
       getDeepCoveredSeasons(),
@@ -248,12 +280,14 @@ const populateDatabaseUnlocked = async () => {
   }
 };
 
-export const populateDatabase = (): Promise<boolean> =>
-  withBulkRefreshLock(populateDatabaseUnlocked);
+export const populateDatabase = (
+  seedPenaltyHistory = false,
+): Promise<boolean> =>
+  withBulkRefreshLock(() => populateDatabaseUnlocked(seedPenaltyHistory));
 
 if (process.argv[1] && process.argv[1] === fileURLToPath(import.meta.url)) {
   try {
-    await populateDatabase();
+    await populateDatabase(process.argv.includes("--seed-penalty-history"));
   } catch {
     process.exitCode = 1;
   } finally {
