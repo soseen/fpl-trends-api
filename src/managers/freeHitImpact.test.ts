@@ -25,6 +25,16 @@ const squad = (ids: number[], gw: number): PickRow[] =>
     };
   });
 const picks = [...squad(regular, 13), ...squad(actual, 14)];
+const captainOnFreeHit = (id: number) =>
+  picks.map((p) =>
+    p.gw !== 14
+      ? p
+      : {
+          ...p,
+          is_captain: p.element_id === id,
+          multiplier: p.position > 11 ? 0 : p.element_id === id ? 2 : 1,
+        },
+  );
 const meta = new Map<
   number,
   { code: number; web_name: string; element_type: number; team_code: number }
@@ -70,7 +80,7 @@ const week = {
   finalized: false,
 };
 
-void test("GW14 selects a forecast XI and captain from the regular squad", () => {
+void test("GW14 keeps Calvert-Lewin as captain on both sides", () => {
   const result = freeHitImpact(14, picks, meta, points, {
     ...week,
     officialPoints: 61,
@@ -90,47 +100,74 @@ void test("GW14 selects a forecast XI and captain from the regular squad", () =>
   assert.ok(ids.includes(356) && ids.includes(362) && ids.includes(115));
   assert.ok(!ids.includes(112) && !ids.includes(504));
   assert.equal(
-    result.regular.players.find((p) => p.player_id === 68)?.multiplier,
+    result.regular.players.find((p) => p.player_id === 346)?.multiplier,
     2,
   );
   assert.equal(
     result.actual.players.find((p) => p.player_id === 346)?.points,
     26,
   );
-  assert.equal(result.regular.total, 43);
+  assert.equal(result.regular.total, 54);
   assert.equal(result.actual.total, 61);
 });
 
-void test("an incomplete forecast falls back to the prior XI independently of the chip picks and realized points", () => {
-  const prior = regular.map((id) => (id === 346 ? 124 : id === 124 ? 346 : id));
+void test("the model selects a captain when the Free Hit captain is not in the permanent squad", () => {
+  const result = freeHitImpact(14, captainOnFreeHit(426), meta, points, week);
+  assert.ok(result);
+  assert.equal(
+    result.regular.players.find((p) => p.multiplier === 2)?.player_id,
+    68,
+  );
+  assert.equal(
+    result.actual.players.find((p) => p.multiplier === 2)?.player_id,
+    426,
+  );
+});
+
+void test("an owned captain is selected even if the forecast would bench him", () => {
+  const lowForecast = new Map(projections).set(346, 0.1);
+  const result = freeHitImpact(14, picks, meta, points, {
+    ...week,
+    projections: lowForecast,
+  });
+  const modelOnly = freeHitImpact(14, captainOnFreeHit(426), meta, points, {
+    ...week,
+    projections: lowForecast,
+  });
+  assert.ok(result && modelOnly);
+  assert.equal(
+    result.regular.players.find((p) => p.multiplier === 2)?.player_id,
+    346,
+  );
+  assert.ok(!modelOnly.regular.players.some((p) => p.player_id === 346));
+});
+
+void test("incomplete forecasts preserve the prior captain when the Free Hit captain is not owned", () => {
   const partial = new Map(projections);
   partial.delete(1);
-  const result = freeHitImpact(
-    14,
-    [...squad(prior, 13), ...squad(actual, 14)],
-    meta,
-    points,
-    { ...week, projections: partial },
-  );
+  const result = freeHitImpact(14, captainOnFreeHit(426), meta, points, {
+    ...week,
+    projections: partial,
+  });
   assert.ok(result);
   assert.equal(result.regular_source, "previous");
   assert.deepEqual(result.promoted_ids, []);
-  assert.ok(!result.regular.players.some((p) => p.player_id === 346));
+  assert.ok(!result.regular.players.some((p) => p.player_id === 426));
   assert.equal(
     result.regular.players.find((p) => p.player_id === 411)?.points,
     12,
   );
-  assert.equal(result.actual.total, 61);
+  assert.equal(result.actual.total, 64);
 });
 
-void test("an absent model captain passes the armband to his vice and a bench player fills his XI slot", () => {
+void test("if the retained captain does not play, the model vice scores double after an auto-sub", () => {
   const appearances = new Map(
     regular.map((id) => [
       id + ":14",
       {
-        minutes: id === 68 ? 0 : 90,
-        can_auto_sub_in: id !== 68,
-        can_auto_sub_out: id === 68,
+        minutes: id === 346 ? 0 : 90,
+        can_auto_sub_in: id !== 346,
+        can_auto_sub_out: id === 346,
       },
     ]),
   );
@@ -140,11 +177,11 @@ void test("an absent model captain passes the armband to his vice and a bench pl
   });
   assert.ok(result);
   assert.equal(
-    result.regular.players.find((p) => p.player_id === 411)?.points,
-    12,
+    result.regular.players.find((p) => p.player_id === 68)?.points,
+    4,
   );
   assert.equal(
-    result.regular.players.some((p) => p.player_id === 68),
+    result.regular.players.some((p) => p.player_id === 346),
     false,
   );
   assert.equal(
@@ -208,5 +245,5 @@ void test("the previous fallback restores an official substitution before applyi
   assert.ok(result);
   assert.equal(result.regular_source, "previous");
   assert.ok(result.regular.players.some((p) => p.player_id === 112));
-  assert.equal(result.regular.total, 43);
+  assert.equal(result.regular.total, 50);
 });

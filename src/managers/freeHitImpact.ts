@@ -67,12 +67,19 @@ function forecastLineup(
   squad: readonly SquadPick[],
   type: (id: number) => number,
   projections: ReadonlyMap<number, number>,
+  captainId: number,
 ): SquadPick[] {
+  const preferred = squad.find((p) => p.element === captainId);
   const xp = (id: number) => projections.get(id)!;
   const byForecast = (a: SquadPick, b: SquadPick) =>
     xp(b.element) - xp(a.element) || a.position - b.position;
   const ranked = [1, 2, 3, 4].map((pos) =>
-    squad.filter((p) => type(p.element) === pos).sort(byForecast),
+    squad
+      .filter((p) => type(p.element) === pos)
+      .sort(
+        (a, b) =>
+          Number(b === preferred) - Number(a === preferred) || byForecast(a, b),
+      ),
   );
   let best: SquadPick[] = [];
   let bestPoints = -Infinity;
@@ -85,7 +92,7 @@ function forecastLineup(
       .sort(byForecast);
     const expected = xi.reduce(
       (points, p) => points + xp(p.element),
-      xp(xi[0]!.element),
+      xp((preferred ?? xi[0]!).element),
     );
     const retained = xi.filter((p) => p.position <= 11).length;
     if (
@@ -98,7 +105,8 @@ function forecastLineup(
     }
   }
   if (best.length !== 11) return [];
-  const [captain, vice] = best;
+  const captain = preferred ?? best[0]!;
+  const vice = best.find((p) => p !== captain);
   const starters = [...best].sort((a, b) => a.position - b.position);
   const reserves = squad
     .filter((p) => !best.includes(p))
@@ -108,6 +116,43 @@ function forecastLineup(
         byForecast(a, b),
     );
   return [...starters, ...reserves].map((p, i) => ({
+    ...p,
+    position: i + 1,
+    captain: p === captain,
+    vice: p === vice,
+  }));
+}
+
+function priorLineup(
+  prior: readonly SquadPick[],
+  type: (id: number) => number,
+  captainId: number,
+): SquadPick[] {
+  const squad = [...prior];
+  const preferred = prior.find((p) => p.element === captainId);
+  if (preferred && preferred.position > 11) {
+    // With no complete forecast, preserve the formation and make only
+    // the same-position change needed to play the observed captain.
+    const starter = squad
+      .slice(0, 11)
+      .reverse()
+      .find((p) => type(p.element) === type(captainId));
+    if (starter) {
+      squad[starter.position - 1] = preferred;
+      squad[preferred.position - 1] = starter;
+    }
+  }
+  const xi = squad.slice(0, 11);
+  const captain =
+    xi.find((p) => p === preferred) ??
+    xi.find((p) => p.captain) ??
+    xi.find((p) => p.vice) ??
+    xi[0]!;
+  const vice =
+    xi.find((p) => p.captain && p !== captain) ??
+    xi.find((p) => p.vice && p !== captain) ??
+    xi.find((p) => p !== captain);
+  return squad.map((p, i) => ({
     ...p,
     position: i + 1,
     captain: p === captain,
@@ -149,26 +194,13 @@ export const freeHitImpact = (
   const complete = prior.every((p) =>
     Number.isFinite(week.projections.get(p.element)),
   );
+  // The actual Free Hit captain is an observed preference. Use it for
+  // the retained squad too, then let normal vice-captain rules handle DNP.
+  const captainId = actual.find((p) => p.captain)!.element;
   const regular = complete
-    ? forecastLineup(prior, type, week.projections)
-    : prior;
+    ? forecastLineup(prior, type, week.projections, captainId)
+    : priorLineup(prior, type, captainId);
   if (regular.length !== 15) return null;
-  if (!complete) {
-    // If forecasts are incomplete, keep the last selected XI and bench.
-    // The previous captain and vice can only wear the armband from the XI.
-    const starters = regular.slice(0, 11);
-    const captain =
-      starters.find((p) => p.captain) ??
-      starters.find((p) => p.vice) ??
-      starters[0]!;
-    const vice =
-      starters.find((p) => p.vice && p !== captain) ??
-      starters.find((p) => p !== captain)!;
-    for (const pick of regular) {
-      pick.captain = pick === captain;
-      pick.vice = pick === vice;
-    }
-  }
   const appearances = new Map(
     [...prior, ...actual].map((p) => [
       p.element,
