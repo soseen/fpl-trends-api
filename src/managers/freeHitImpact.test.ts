@@ -51,76 +51,162 @@ record(
   [2, 2, 1, 1, 2, 2, 2, 16, 1, 6, 13, 2, 10, 1, 0],
 );
 
-void test("GW14 compares only the two scoring XIs at base points", () => {
-  const result = freeHitImpact(
-    14,
-    picks,
-    meta,
-    new Map([...points, ["1:13", 99]]),
-  );
+const projections = new Map(
+  regular.map((id, i) => [
+    id,
+    [
+      2.83, 3.15, 3.53, 3.54, 4.6, 5.68, 4.89, 4.62, 5.06, 5.56, 4.78, 0.03,
+      4.37, 3.34, 0.94,
+    ][i]!,
+  ]),
+);
+const week = {
+  baselineGw: 13,
+  projections,
+  appearances: new Map<
+    string,
+    { minutes: number; can_auto_sub_in: boolean; can_auto_sub_out: boolean }
+  >(),
+  finalized: false,
+};
+
+void test("GW14 selects a forecast XI and captain from the regular squad", () => {
+  const result = freeHitImpact(14, picks, meta, points, {
+    ...week,
+    officialPoints: 61,
+    finalized: true,
+    appearances: new Map(
+      regular.map((id) => [
+        id + ":14",
+        { minutes: 90, can_auto_sub_in: true, can_auto_sub_out: false },
+      ]),
+    ),
+  });
   assert.ok(result);
-  assert.deepEqual(
-    result.regular.players.map((p) => p.player_id),
-    regular.slice(0, 11),
+  assert.equal(result.regular_source, "onside");
+  assert.deepEqual(result.promoted_ids, [115]);
+  const ids = result.regular.players.map((p) => p.player_id);
+  assert.equal(ids.length, 11);
+  assert.ok(ids.includes(356) && ids.includes(362) && ids.includes(115));
+  assert.ok(!ids.includes(112) && !ids.includes(504));
+  assert.equal(
+    result.regular.players.find((p) => p.player_id === 68)?.multiplier,
+    2,
   );
-  assert.deepEqual(
-    result.actual.players.map((p) => p.player_id),
-    actual.slice(0, 11),
+  assert.equal(
+    result.actual.players.find((p) => p.player_id === 346)?.points,
+    26,
   );
-  assert.deepEqual(result.promoted_ids, []);
-  assert.equal(result.actual.players[0]?.code, 1385);
-  assert.equal(result.regular.total, 37);
-  assert.equal(result.actual.total, 48);
+  assert.equal(result.regular.total, 43);
+  assert.equal(result.actual.total, 61);
 });
 
-void test("promotes a shared forward over the lowest eligible scorer, protecting shared players and three defenders", () => {
+void test("an incomplete forecast falls back to the prior XI independently of the chip picks and realized points", () => {
   const prior = regular.map((id) => (id === 346 ? 124 : id === 124 ? 346 : id));
-  const scores = new Map(points);
-  scores.set("124:14", 8);
+  const partial = new Map(projections);
+  partial.delete(1);
   const result = freeHitImpact(
     14,
     [...squad(prior, 13), ...squad(actual, 14)],
     meta,
-    scores,
-  );
-  assert.ok(result);
-  assert.deepEqual(result.promoted_ids, [346]);
-  const ids = result.regular.players.map((p) => p.player_id);
-  assert.equal(ids.length, 11);
-  assert.ok(ids.includes(346) && ids.includes(166) && ids.includes(356));
-  assert.ok(!ids.includes(368));
-  assert.equal(result.regular.total, 43);
-});
-
-void test("promotions can include a goalkeeper and a defender after a Bench Boost", () => {
-  const prior = squad(regular, 13).map((p) => ({ ...p, multiplier: 1 }));
-  const current = actual.map((id) => (id === 385 ? 497 : id === 60 ? 504 : id));
-  const result = freeHitImpact(
-    14,
-    [...prior, ...squad(current, 14)],
-    meta,
     points,
+    { ...week, projections: partial },
   );
   assert.ok(result);
-  assert.deepEqual(result.promoted_ids, [497, 504]);
-  assert.equal(result.regular.players[0]?.player_id, 497);
-  assert.equal(result.regular.total, 42);
+  assert.equal(result.regular_source, "previous");
+  assert.deepEqual(result.promoted_ids, []);
+  assert.ok(!result.regular.players.some((p) => p.player_id === 346));
+  assert.equal(
+    result.regular.players.find((p) => p.player_id === 411)?.points,
+    12,
+  );
+  assert.equal(result.actual.total, 61);
 });
 
-void test("respects auto-subs and rejects incomplete squads or invalid formations", () => {
-  const subs = picks.map((p) =>
+void test("an absent model captain passes the armband to his vice and a bench player fills his XI slot", () => {
+  const appearances = new Map(
+    regular.map((id) => [
+      id + ":14",
+      {
+        minutes: id === 68 ? 0 : 90,
+        can_auto_sub_in: id !== 68,
+        can_auto_sub_out: id === 68,
+      },
+    ]),
+  );
+  const result = freeHitImpact(14, picks, meta, points, {
+    ...week,
+    appearances,
+  });
+  assert.ok(result);
+  assert.equal(
+    result.regular.players.find((p) => p.player_id === 411)?.points,
+    12,
+  );
+  assert.equal(
+    result.regular.players.some((p) => p.player_id === 68),
+    false,
+  );
+  assert.equal(
+    result.regular.players.some((p) => p.player_id === 124),
+    true,
+  );
+});
+
+void test("FPL scoring multipliers include a real vice captain and handle an unfilled slot", () => {
+  const actualDnp = picks.map((p) =>
     p.gw !== 14
       ? p
-      : p.element_id === 60
+      : p.element_id === 346
         ? { ...p, multiplier: 0 }
-        : p.element_id === 4
-          ? { ...p, multiplier: 1 }
+        : p.is_vice
+          ? { ...p, multiplier: 2 }
           : p,
   );
-  assert.equal(freeHitImpact(14, subs, meta, points)?.actual.total, 57);
-  assert.equal(freeHitImpact(14, picks.slice(1), meta, points), null);
-  const invalid = picks.map((p) =>
-    p.element_id === 1 ? { ...p, element_id: 4 } : p,
+  const result = freeHitImpact(14, actualDnp, meta, points, week);
+  assert.ok(result);
+  assert.equal(result.actual.players.length, 11);
+  assert.equal(
+    result.actual.players.find((p) => p.player_id === 346)?.points,
+    0,
   );
-  assert.equal(freeHitImpact(14, invalid, meta, points), null);
+  assert.equal(
+    result.actual.players.find((p) => p.player_id === 566)?.multiplier,
+    2,
+  );
+  assert.equal(result.actual.total, 36);
+  assert.equal(
+    freeHitImpact(14, actualDnp, meta, points, {
+      ...week,
+      officialPoints: 61,
+      finalized: true,
+    }),
+    null,
+  );
+  assert.equal(freeHitImpact(14, picks.slice(1), meta, points, week), null);
+});
+
+void test("the previous fallback restores an official substitution before applying the chip week's points", () => {
+  const prior = squad(regular, 13).map((p) =>
+    p.element_id === 112
+      ? { ...p, position: 14, multiplier: 0 }
+      : p.element_id === 115
+        ? { ...p, position: 2, multiplier: 1 }
+        : p,
+  );
+  const result = freeHitImpact(
+    14,
+    [...prior, ...squad(actual, 14)],
+    meta,
+    points,
+    {
+      ...week,
+      projections: new Map(),
+      baselineSubs: [{ element_in: 115, element_out: 112 }],
+    },
+  );
+  assert.ok(result);
+  assert.equal(result.regular_source, "previous");
+  assert.ok(result.regular.players.some((p) => p.player_id === 112));
+  assert.equal(result.regular.total, 43);
 });

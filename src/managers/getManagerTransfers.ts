@@ -422,15 +422,28 @@ export const getManagerTransfers = async (
   const allFhGws = new Set(
     history.chips.filter((c) => c.name === "freehit").map((c) => c.event),
   );
-  // A range beginning with the chip still needs the preceding finalized XV.
-  // Resolve it through the freshness checks even if we have persisted rows.
-  const baseline =
-    startGw > 1 && allFhGws.has(startGw)
-      ? await resolvePicks(entryId, [startGw - 1])
-      : null;
+  const baselineByGw = new Map<number, number>();
+  for (const gw of allFhGws) {
+    if (gw < startGw || gw > endGw) continue;
+    let baseline = gw - 1;
+    while (allFhGws.has(baseline)) baseline--;
+    if (baseline >= 1) baselineByGw.set(gw, baseline);
+  }
+  // Resolve the permanent squad even when the displayed range begins
+  // on the Free Hit, or follows another Free Hit in the previous GW.
+  const baselineGws = [...new Set(baselineByGw.values())].filter(
+    (gw) => gw < startGw,
+  );
+  const baseline = baselineGws.length
+    ? await resolvePicks(entryId, baselineGws)
+    : null;
+  const baselineSubs = new Map([
+    ...(baseline?.substitutions ?? []),
+    ...(resolvedRequiredPicks.substitutions ?? []),
+  ]);
   const resolvedPicks = {
     picks: [
-      ...historicalPicks.filter((p) => !baseline || p.gw !== startGw - 1),
+      ...historicalPicks.filter((p) => !baselineGws.includes(p.gw)),
       ...(baseline?.picks ?? []),
       ...resolvedRequiredPicks.picks,
     ],
@@ -499,6 +512,9 @@ export const getManagerTransfers = async (
   for (const gw of [...fhGws, ...wcGws]) {
     for (const id of finalXv.get(gw - 1) ?? []) widenedIds.add(id);
     for (const id of finalXv.get(gw) ?? []) widenedIds.add(id);
+  }
+  for (const baseline of baselineByGw.values()) {
+    for (const id of finalXv.get(baseline) ?? []) widenedIds.add(id);
   }
   for (const gw of bbGws) {
     for (const id of finalXv.get(gw) ?? []) widenedIds.add(id);
@@ -581,9 +597,10 @@ export const getManagerTransfers = async (
     resolved.rows.filter((t) => !allFhGws.has(t.gw)),
   );
   const nextOutGwMap = buildNextOutGwMap(permanent, allFhGws);
-  const forecasts = displayTransfers.length
-    ? await projectionsByWeek(deadlines)
-    : new Map<number, Map<number, number>>();
+  const forecasts =
+    displayTransfers.length || fhGws.size
+      ? await projectionsByWeek(deadlines)
+      : new Map<number, Map<number, number>>();
   const windows = displayTransfers.map((t) => {
     const sale = nextOutGwMap.get(t.in_element + ":" + t.gw);
     const repurchase = permanent.find(
@@ -686,7 +703,19 @@ export const getManagerTransfers = async (
   };
 
   for (const gw of fhGws) {
-    const impact = freeHitImpact(gw, resolvedPicks.picks, meta, perRound);
+    const baselineGw = baselineByGw.get(gw);
+    const finalized = deadlines.find((e) => e.id === gw)?.data_checked ?? false;
+    const impact =
+      baselineGw === undefined
+        ? null
+        : freeHitImpact(gw, resolvedPicks.picks, meta, perRound, {
+            baselineGw,
+            baselineSubs: baselineSubs.get(baselineGw),
+            appearances,
+            projections: forecasts.get(gw) ?? new Map(),
+            officialPoints: history.current.find((h) => h.event === gw)?.points,
+            finalized,
+          });
     if (!impact) {
       resolvedPicks.incomplete = true;
       continue;

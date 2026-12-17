@@ -25,5 +25,5 @@ export const analysisRevision = (
     .update(
       `:${curveAt ?? ""}:${finalCurve ? "final" : curveAt && Date.now() - curveAt > LIVE_CURVE_MAX_AGE_MS ? "stale" : "live"}`,
     )
-    .update(`:transfer-lineups-v1:${eoIds.join(":")}`)
+    .update(`:transfer-lineups-v2:${eoIds.join(":")}`)
     .digest("hex");

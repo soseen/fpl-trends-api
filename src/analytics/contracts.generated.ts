@@ -517,6 +517,7 @@ export const ManagerTransfersSchema = z.object({
                 team_code: z.number().finite(),
                 element_type: z.number().finite(),
                 points: z.number().finite(),
+                multiplier: z.number().finite().optional(),
               }),
             ),
             total: z.number().finite(),
@@ -530,11 +531,15 @@ export const ManagerTransfersSchema = z.object({
                 team_code: z.number().finite(),
                 element_type: z.number().finite(),
                 points: z.number().finite(),
+                multiplier: z.number().finite().optional(),
               }),
             ),
             total: z.number().finite(),
           }),
           promoted_ids: z.array(z.number().finite()),
+          regular_source: z
+            .union([z.literal("onside"), z.literal("previous")])
+            .optional(),
         }),
       ]),
       gross_net_points: z.number().finite(),
