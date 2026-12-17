@@ -23,6 +23,7 @@ export type EntryEventPick = {
 };
 
 export type EntryEventPicksResponse = {
+  automatic_subs?: { element_in: number; element_out: number }[];
   active_chip: string | null;
   picks: EntryEventPick[];
   entry_history: {

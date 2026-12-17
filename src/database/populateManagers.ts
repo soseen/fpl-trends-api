@@ -577,7 +577,12 @@ const ingestPicksForMissingGws = async (
       sample_page: sourcePage ?? null,
     },
   });
-  await persistPickElements(entryId, currentGw, payload.picks ?? []);
+  await persistPickElements(
+    entryId,
+    currentGw,
+    payload.picks ?? [],
+    payload.automatic_subs,
+  );
 };
 
 // One FPL fetch for managers missing transfer coverage, then again only when

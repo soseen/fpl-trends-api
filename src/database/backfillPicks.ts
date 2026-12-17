@@ -144,7 +144,12 @@ const fetchAndStorePicks = async (
       sampled_at_gw: sampledAtGw,
     },
   });
-  await persistPickElements(entryId, gw, payload.picks ?? []);
+  await persistPickElements(
+    entryId,
+    gw,
+    payload.picks ?? [],
+    payload.automatic_subs,
+  );
 };
 
 const ingestStratum = async (

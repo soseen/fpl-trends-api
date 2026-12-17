@@ -64,6 +64,8 @@ void it("reports unavailable when neither a complete curve nor a recent sample e
   replaceMethod(t, prisma, "$queryRawUnsafe", (query: string) =>
     query.includes("AS population") ? [{ population: 10408519 }] : [],
   );
+  // The benchmark fallback must also be empty on a populated local database.
+  replaceMethod(t, prisma, "$queryRaw", () => []);
 
   const curve = await overallRankMovementCurve(4);
   assert.equal(curve.estimator, null);

@@ -108,7 +108,12 @@ try {
             throw new Error(
               `Official player/squad/history scores disagree for entry ${entry}, GW${gw}`,
             );
-          await persistPickElements(entry, gw, official.picks);
+          await persistPickElements(
+            entry,
+            gw,
+            official.picks,
+            official.automatic_subs,
+          );
           await prisma.manager_picks.update({
             where: { entry_id_gw: { entry_id: entry, gw } },
             data: {

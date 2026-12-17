@@ -1,3 +1,6 @@
+import { describeWeek, type TransferWeek } from "./transferBreakdown.js";
+import { projectionsByWeek } from "./onsideForecasts.js";
+import type { ReplayPlayer } from "./onsideReplay.js";
 import { freeHitImpact, type FreeHitImpact } from "./freeHitImpact.js";
 import { prisma } from "../database/client.js";
 import { resolveTransfers, type TransferRow } from "./resolveTransfers.js";
@@ -7,7 +10,10 @@ import {
   resolvePicks,
   type PickRow,
 } from "./resolvePicks.js";
-import { fetchHistoryPointsByRound } from "./transferImpactCalc.js";
+import {
+  fetchHistoryPointsByRound,
+  type Appearance,
+} from "./transferImpactCalc.js";
 import {
   fetchPlayerGwRankStats,
   ownershipPct,
@@ -38,66 +44,17 @@ export type TransferImpactPlayer = {
   code: number;
   team_code: number;
   element_type: number; // 1=GK, 2=DEF, 3=MID, 4=FWD
-  // Points contributed in the per-pair comparison window. IN and OUT
-  // share the same window — the pair represents "what happened while
-  // I held the IN player". Once the IN player is sold, the next pair
-  // takes over (their OUT side or the next IN side picks up coverage).
-  //   Window  = [transfer.gw, lastOwnedGw_of_IN] for normal transfers
-  //             (lastOwnedGw = GW before the IN player was next
-  //             transferred OUT, or endGw if still owned).
-  // What's summed:
-  //   IN side → SUM of history.points for GWs the player was on the
-  //             field (multiplier > 0). Benched GWs contribute 0; the
-  //             captain ×2 is intentionally NOT applied — keeping
-  //             doubling on IN only creates a one-sided bias because
-  //             we can't assume the user would have captained the OUT
-  //             player too.
-  //   OUT side → raw history.points scaled by an effective start-rate.
-  //             Primary signal is the user's pre-sale ratio
-  //             (started_GWs / owned_GWs); when that ratio is
-  //             ambiguous or the sample is small we defer to a coarse
-  //             "is this a starter-tier asset" check on the player's
-  //             price + ownership + season starts:
-  //               rate ≥ 50% with owned ≥ 2 → effective = 1 (starter,
-  //                                            full raw)
-  //               rate < 25% with owned ≥ 4 → effective = 0 (bench
-  //                                            filler, with badge)
-  //               owned = 0 OR ambiguous middle → defer to global
-  //                                            starter check:
-  //                  - player passes → effective = 1
-  //                  - player doesn't pass → effective = rate (linear,
-  //                                          with `points_approximated`
-  //                                          flag for the "~" UI prefix)
-  //             FH GWs INSIDE the window are skipped (FH overrides the
-  //             normal squad, so the kept-OUT counterfactual is false).
+  // Total for this side including substitutions and changes in captaincy.
   points_in_window: number;
-  // True when the model treats this player as a non-starter (bench role)
-  // in the manager's squad. Used by the UI to render a bench icon next
-  // to the tile so a 0/low points figure reads as "bench fodder" rather
-  // than "bad luck blank".
-  //   IN side  → flagged if mult > 0 in < 25% of the pair window's GWs.
-  //   OUT side → flagged if pre-transfer started/owned < 25%.
-  // Both sides require ≥ 2 GWs of data to flag — single-GW windows or
-  // single-GW ownership histories are too noisy to label.
   bench_role: boolean;
-  // True when `points_in_window` is a scaled approximation rather than
-  // the player's raw scoring. Only set on OUT-side tiles in the
-  // rotational range (pre-transfer start rate 25-50%), where we keep
-  // the linear scaling but signal the approximation with a "~" prefix
-  // and tooltip. Clear starters (rate ≥ 50%) round up to full raw
-  // (no flag), and bench-role picks (rate < 25%) zero out instead.
   points_approximated: boolean;
-  // Estimated rank swing from this side's base point contribution.
-  // IN players are positive; OUT players are the counterfactual points
-  // left behind, so they are negative. Captaincy is intentionally kept
-  // out of this tab and shown by the captain-impact endpoint.
-  // Null when the manager has no usable rank-density sample.
   rank_impact: number | null;
   // Average selected-by percentage across scored fixture GWs in the window.
   avg_ownership_pct: number | null;
 };
 
 export type TransferImpactPair = {
+  weeks: TransferWeek[];
   player_in: TransferImpactPlayer;
   player_out: TransferImpactPlayer;
   net_points: number; // in.points_in_window - out.points_in_window
@@ -194,15 +151,6 @@ type FootballerMeta = {
   // "premium ↔ premium, mid ↔ mid, fodder ↔ fodder" rather than relying
   // on arbitrary FPL transfer-log order.
   now_cost: number | null;
-  // Selected-by-percent ("5.5" etc., kept as a string in FPL's payload).
-  // Community-consensus signal for "is this a starter" — used as a
-  // tiebreaker on the OUT-side effective-rate decision when the user's
-  // pre-sale sample is too small or too noisy to classify confidently.
-  selected_by_percent: string | null;
-  // Season-to-date starts count. A player with many starts for their
-  // club is a real starter; one with few is a fringe/bench option. Same
-  // tiebreaker role as ownership.
-  starts: number | null;
 };
 
 const fetchFootballerMeta = async (
@@ -218,31 +166,9 @@ const fetchFootballerMeta = async (
       team_code: true,
       element_type: true,
       now_cost: true,
-      selected_by_percent: true,
-      starts: true,
     },
   });
   return new Map(rows.map((r) => [r.id, r]));
-};
-
-// "Is this player a starter-tier asset at the league level?" — used as a
-// tiebreaker when the user's pre-sale sample is too small or too
-// ambiguous to classify confidently. Three independent coarse signals;
-// the player passes when at least two clear their floors. Floors are
-// set deliberately low so we only catch obvious bench-fodder.
-const isLikelyStarter = (meta: FootballerMeta | undefined): boolean => {
-  if (!meta) return false;
-  const priceTenths = meta.now_cost ?? 0; // 50 = £5.0m
-  const ownershipPct = Number.parseFloat(meta.selected_by_percent ?? "0") || 0;
-  const starts = meta.starts ?? 0;
-  const PRICE_FLOOR = 50;
-  const OWNERSHIP_FLOOR = 5;
-  const STARTS_FLOOR = 10;
-  let signals = 0;
-  if (priceTenths >= PRICE_FLOOR) signals += 1;
-  if (ownershipPct >= OWNERSHIP_FLOOR) signals += 1;
-  if (starts >= STARTS_FLOOR) signals += 1;
-  return signals >= 2;
 };
 
 const toPlayer = (
@@ -266,24 +192,6 @@ const toPlayer = (
   avg_ownership_pct: avgOwnershipPct,
 });
 
-// (gw, player_id) → multiplier from the user's picks. Anything not in the
-// map (player not in user's squad that GW) is treated as multiplier 0 by
-// callers via `?? 0`.
-type MultiplierMap = Map<number, Map<number, number>>;
-
-const buildMultiplierMap = (picks: ReadonlyArray<PickRow>): MultiplierMap => {
-  const m: MultiplierMap = new Map();
-  for (const p of picks) {
-    let inner = m.get(p.gw);
-    if (!inner) {
-      inner = new Map();
-      m.set(p.gw, inner);
-    }
-    inner.set(p.element_id, p.multiplier);
-  }
-  return m;
-};
-
 // Set of element_ids in the user's final XV (15-man squad) for that GW.
 // Used to filter "ghost" transfers — players that were transferred IN
 // during the GW but reversed out before the deadline. Their final-XV
@@ -301,62 +209,6 @@ const buildFinalXvMap = (picks: ReadonlyArray<PickRow>): FinalXvMap => {
     inner.add(p.element_id);
   }
   return m;
-};
-
-// IN-player points: bench-aware but NOT captain-aware. For each GW in
-// [transfer.gw, windowEnd], counts the player's raw points if they were
-// on the field (multiplier > 0), and 0 if benched. The captain ×2 (and
-// triple-captain ×3) is deliberately NOT applied — the user pointed out
-// that doubling IN points without doubling OUT creates a one-sided bias,
-// and we genuinely can't establish what the OUT player would have been
-// captained as. So both sides cap at 1× per GW for symmetry.
-const inPointsInWindow = (
-  perRound: Map<string, number>,
-  multipliers: MultiplierMap,
-  playerId: number,
-  fromGw: number,
-  windowEnd: number,
-  fhGws: ReadonlySet<number>,
-): number => {
-  let total = 0;
-  for (let gw = fromGw; gw <= windowEnd; gw += 1) {
-    if (fhGws.has(gw)) continue;
-    const pts = perRound.get(`${playerId}:${gw}`) ?? 0;
-    if (pts === 0) continue;
-    const mult = multipliers.get(gw)?.get(playerId) ?? 0;
-    if (mult <= 0) continue;
-    total += pts;
-  }
-  return total;
-};
-
-// OUT-player points: raw history points scaled by `starterRate` across
-// the window, with FH GWs skipped FOR NORMAL transfers.
-//
-// `starterRate` is the fraction of "would I have started this player"
-// applied each GW (pre-transfer started_GWs / owned_GWs in the user's
-// actual lineup). Dead-bench picks contribute ~0; rotational players
-// get partial credit; true starters get full raw.
-//
-// The Free Hit comparison owns the entire chip week on both sides.
-const outPointsInWindow = (
-  perRound: Map<string, number>,
-  playerId: number,
-  fromGw: number,
-  windowEnd: number,
-  starterRate: number,
-  fhGws: ReadonlySet<number>,
-): number => {
-  if (starterRate <= 0) return 0;
-  let total = 0;
-  for (let gw = fromGw; gw <= windowEnd; gw += 1) {
-    if (fhGws.has(gw)) continue;
-    total += (perRound.get(`${playerId}:${gw}`) ?? 0) * starterRate;
-  }
-  // Round to keep tile labels and gain pills integer-clean. The few
-  // fractional points lost here are rounding noise on a metric that's
-  // already a counterfactual estimate.
-  return Math.round(total);
 };
 
 // Average picked percentage for context/tooltips. It is deliberately
@@ -420,72 +272,20 @@ const buildNextOutGwMap = (
   return result;
 };
 
-// For each (OUT player, transfer GW), compute the fraction of
-// pre-transfer GWs the user *actually started them* (i.e. had multiplier
-// > 0 in the user's lineup). Used to scale that player's raw history
-// points on the OUT side, so dead-bench picks contribute ~0, rotational
-// players get partial credit, and true starters keep full raw.
-//
-// Captain doubling is collapsed into a binary "did they start?"
-// signal — any positive multiplier counts as 1, consistent with the
-// IN-side rule.
-//
-// Skips ALL Free Hit GWs (including out-of-range ones) while scanning
-// history because the FH XV is temporary and doesn't reflect the
-// underlying squad's role for the OUT player.
-//
-// Falls back to rate = 1 with owned = 0 when the player has no usable
-// pre-transfer ownership history (e.g. transfer at GW 1, or a player
-// only owned inside earlier FH GWs). `owned` is exposed so callers
-// can suppress the "bench role" UI flag on too-thin samples.
-type OutStarterStat = { rate: number; owned: number };
-const buildOutStarterRateMap = (
-  transfers: ReadonlyArray<TransferRow>,
-  multipliers: MultiplierMap,
-  finalXv: FinalXvMap,
-  fhGws: ReadonlySet<number>,
-): Map<string, OutStarterStat> => {
-  const result = new Map<string, OutStarterStat>();
-  for (const t of transfers) {
-    const key = `${t.out_element}:${t.gw}`;
-    let owned = 0;
-    let started = 0;
-    for (let g = 1; g < t.gw; g += 1) {
-      if (fhGws.has(g)) continue;
-      const xv = finalXv.get(g);
-      if (!xv?.has(t.out_element)) continue;
-      owned += 1;
-      const mult = multipliers.get(g)?.get(t.out_element) ?? 0;
-      if (mult > 0) started += 1;
-    }
-    result.set(key, { rate: owned > 0 ? started / owned : 1, owned });
+// Follow same-deadline moves through intermediate purchases and discard round trips.
+function netTransfers(rows: readonly TransferRow[]) {
+  const chains = new Map<string, TransferRow>();
+  for (const t of rows) {
+    const key = t.gw + ":" + t.out_element;
+    const previous = chains.get(key);
+    chains.delete(key);
+    const out = previous?.out_element ?? t.out_element;
+    if (out !== t.in_element)
+      chains.set(t.gw + ":" + t.in_element, { ...t, out_element: out });
   }
-  return result;
-};
+  return [...chains.values()];
+}
 
-// Wildcard intra-GW chains (e.g. Raya → Pickford → Petrović)
-// inflate the transfer count and clutter the UI with intermediate states
-// the user never actually committed to. Collapse those GWs to net diffs:
-//   removed = prev XV − current XV   (players actually leaving the squad)
-//   added   = current XV − prev XV   (players actually joining the squad)
-//
-// The XV diff is the source of truth — iterating the FPL transfer log
-// alone misses players whose only IN/OUT events were ghost-filtered as
-// intermediate chain steps (e.g. Hill→A→Virgil collapsed to Hill→Virgil
-// where the Hill→A transfer was filtered because A isn't in the final
-// XV). The raw transfer log is only consulted for *ordering* the UI
-// tiles in a way that loosely matches the order the user made the
-// transfers.
-//
-// Pair removed↔added by element_type so the UI rows are positionally
-// consistent (DEF→DEF, MID→MID). Squad sizes are fixed (2 GK / 5 DEF /
-// 5 MID / 3 FWD), so per-position counts always match.
-//
-// Falls back to the ghost-filtered transfers for the GW when prev XV is
-// missing (e.g. range starts on the chip GW so we have no GW(t-1) picks).
-//
-// Normal GWs are NOT collapsed — every transfer there represents a free
-// transfer or a hit and is meaningful to surface individually.
 const collapseChainTransfers = (
   realTransfers: ReadonlyArray<TransferRow>,
   rawInRange: ReadonlyArray<TransferRow>,
@@ -664,10 +464,9 @@ export const getManagerTransfers = async (
   }
 
   const finalXv = buildFinalXvMap(resolvedPicks.picks);
-  const multipliers = buildMultiplierMap(resolvedPicks.picks);
 
   // Exclude intermediate transfers reversed before the deadline.
-  const realTransfers = inRange.filter((t) => {
+  const realTransfers = netTransfers(inRange).filter((t) => {
     const xv = finalXv.get(t.gw);
     return xv ? xv.has(t.in_element) : false;
   });
@@ -692,6 +491,7 @@ export const getManagerTransfers = async (
   for (const [gw, m] of gwMeta) if (m.chip === "bboost") bbGws.add(gw);
 
   const widenedIds = new Set<number>();
+  for (const p of resolvedRequiredPicks.picks) widenedIds.add(p.element_id);
   for (const t of realTransfers) {
     widenedIds.add(t.in_element);
     widenedIds.add(t.out_element);
@@ -722,16 +522,28 @@ export const getManagerTransfers = async (
     estimator: null,
   };
 
-  const [meta, perRound, rankStats, rankContext] = await Promise.all([
-    fetchFootballerMeta(Array.from(widenedIds)),
-    fetchHistoryPointsByRound(Array.from(widenedIds), minTransferGw, endGw),
-    includeRank
-      ? fetchPlayerGwRankStats(Array.from(widenedIds), minTransferGw, endGw)
-      : Promise.resolve(new Map<string, PlayerGwRankStat>()),
-    includeRank
-      ? resolveRankImpactContext(entryId, startGw, endGw, history)
-      : Promise.resolve(emptyRankContext),
-  ]);
+  const appearances = new Map<string, Appearance>();
+  const [meta, perRound, rankStats, rankContext, deadlines] = await Promise.all(
+    [
+      fetchFootballerMeta(Array.from(widenedIds)),
+      fetchHistoryPointsByRound(
+        Array.from(widenedIds),
+        minTransferGw,
+        endGw,
+        appearances,
+      ),
+      includeRank
+        ? fetchPlayerGwRankStats(Array.from(widenedIds), minTransferGw, endGw)
+        : Promise.resolve(new Map<string, PlayerGwRankStat>()),
+      includeRank
+        ? resolveRankImpactContext(entryId, startGw, endGw, history)
+        : Promise.resolve(emptyRankContext),
+      prisma.events.findMany({
+        where: { id: { gte: minTransferGw, lte: endGw } },
+        select: { id: true, deadline_time_epoch: true, data_checked: true },
+      }),
+    ],
+  );
 
   // Compute the actual Bench Boost bonus per GW: the sum of raw history
   // points scored by the user's bench (positions 12-15) in that GW.
@@ -765,14 +577,88 @@ export const getManagerTransfers = async (
   // Build the next-OUT lookup from the FULL transfer log so we can
   // surface sales that happen past endGw on the "Sold in GW X" badge.
   // The window-end calc still caps at endGw; the badge does not.
-  const nextOutGwMap = buildNextOutGwMap(resolved.rows, allFhGws);
-
-  const outStarterRateMap = buildOutStarterRateMap(
-    displayTransfers,
-    multipliers,
-    finalXv,
-    allFhGws,
+  const permanent = netTransfers(
+    resolved.rows.filter((t) => !allFhGws.has(t.gw)),
   );
+  const nextOutGwMap = buildNextOutGwMap(permanent, allFhGws);
+  const forecasts = displayTransfers.length
+    ? await projectionsByWeek(deadlines)
+    : new Map<number, Map<number, number>>();
+  const windows = displayTransfers.map((t) => {
+    const sale = nextOutGwMap.get(t.in_element + ":" + t.gw);
+    const repurchase = permanent.find(
+      (move) => move.gw > t.gw && move.in_element === t.out_element,
+    )?.gw;
+    const end = Math.min(
+      endGw,
+      (sale ?? Infinity) - 1,
+      (repurchase ?? Infinity) - 1,
+    );
+    return { t, sale, end, weeks: [] as TransferWeek[] };
+  });
+  for (let gw = minTransferGw; gw <= endGw; gw++) {
+    const active = windows.filter((w) => w.t.gw <= gw && w.end >= gw);
+    if (!active.length) continue;
+    const moves = new Map(active.map(({ t }) => [t.in_element, t.out_element]));
+    const picks = resolvedRequiredPicks.picks
+      .filter((p) => p.gw === gw)
+      .map((p) => ({
+        element: p.element_id,
+        position: p.position,
+        multiplier: p.multiplier,
+        captain: p.is_captain,
+        vice: p.is_vice,
+      }));
+    const players = new Map<number, ReplayPlayer>();
+    const checked = deadlines.find((e) => e.id === gw)?.data_checked ?? false;
+    for (const id of [...picks.map((p) => p.element), ...moves.values()]) {
+      const key = id + ":" + gw;
+      const stats = appearances.get(key) ?? {
+        minutes: 0,
+        can_auto_sub_in: false,
+        can_auto_sub_out: checked,
+      };
+      players.set(id, {
+        ...stats,
+        element_type: meta.get(id)?.element_type ?? null,
+        total_points: perRound.get(key) ?? 0,
+      });
+    }
+    const automaticSubs = resolvedRequiredPicks.substitutions?.get(gw);
+    const actual = picks.reduce(
+      (sum, p) => sum + p.multiplier * players.get(p.element)!.total_points,
+      0,
+    );
+    const verified =
+      !checked ||
+      actual === history.current.find((h) => h.event === gw)?.points;
+    const rows =
+      verified && !allFhGws.has(gw) && automaticSubs
+        ? describeWeek(
+            gw,
+            {
+              players,
+              picks,
+              automaticSubs,
+              projections: forecasts.get(gw) ?? new Map(),
+              chip: gwMeta.get(gw)?.chip ?? null,
+            },
+            moves,
+            meta,
+          )
+        : null;
+    for (const w of active) {
+      w.weeks.push(
+        rows?.get(w.t.in_element) ?? {
+          gw,
+          status: allFhGws.has(gw) ? "freehit" : "unavailable",
+          out: null,
+          into: null,
+          net: null,
+        },
+      );
+    }
+  }
 
   const ensureEvent = (gw: number): TransferImpactEvent => {
     let ev = eventByGw.get(gw);
@@ -810,65 +696,21 @@ export const getManagerTransfers = async (
     ev.gross_net_points = impact.actual.total - impact.regular.total;
   }
 
-  for (const t of displayTransfers) {
-    const nextOutGw = nextOutGwMap.get(`${t.in_element}:${t.gw}`);
-    // Compare both sides only during the incoming player's ownership.
-    const windowEnd = Math.min(
-      nextOutGw !== undefined ? nextOutGw - 1 : endGw,
-      endGw,
-    );
-
-    const inPts = inPointsInWindow(
-      perRound,
-      multipliers,
-      t.in_element,
-      t.gw,
-      windowEnd,
-      allFhGws,
-    );
-    // OUT-side effective rate — primary signal is the user's pre-sale
-    // start rate; for noisy/ambiguous user data we defer to a global
-    // "is this a starter-tier asset" signal (price + ownership + season
-    // starts) so a small or partial pre-sale sample doesn't mislabel a
-    // clear starter as bench (or vice versa).
-    //
-    // Cases:
-    //   rate ≥ 50% AND owned ≥ 2     → starter (effective = 1, full raw)
-    //   rate < 25% AND owned ≥ 4     → bench (effective = 0, with badge)
-    //   no pre-sale data (owned = 0) → defer to global signal
-    //   anything else (ambiguous)    → defer to global signal:
-    //     - global says starter      → effective = 1
-    //     - global says fringe       → linear scaling (rate × raw) with "~"
-    const outStarter = outStarterRateMap.get(`${t.out_element}:${t.gw}`) ?? {
-      rate: 0,
-      owned: 0,
-    };
-    const STARTER_THRESHOLD = 0.5;
-    const BENCH_ROLE_THRESHOLD = 0.25;
-    const CONFIDENT_SAMPLE = 4;
-    const rawRate = outStarter.rate;
-    const ownedGws = outStarter.owned;
-    const outMeta = meta.get(t.out_element);
-    const outLikelyStarter = isLikelyStarter(outMeta);
-    let effectiveRate: number;
-    if (ownedGws === 0) {
-      effectiveRate = outLikelyStarter ? 1 : 0;
-    } else if (rawRate >= STARTER_THRESHOLD && ownedGws >= 2) {
-      effectiveRate = 1;
-    } else if (rawRate < BENCH_ROLE_THRESHOLD && ownedGws >= CONFIDENT_SAMPLE) {
-      effectiveRate = 0;
-    } else if (outLikelyStarter) {
-      effectiveRate = 1;
-    } else {
-      effectiveRate = rawRate;
-    }
-    const outPts = outPointsInWindow(
-      perRound,
-      t.out_element,
-      t.gw,
-      windowEnd,
-      effectiveRate,
-      allFhGws,
+  for (const { t, sale: nextOutGw, end: windowEnd, weeks } of windows) {
+    const scored = weeks.filter((w) => w.net !== null);
+    const inPts = scored.reduce((sum, w) => sum + w.into!.total, 0);
+    const outPts = scored.reduce((sum, w) => sum + w.out!.total, 0);
+    const benchRole = (side: "out" | "into") =>
+      scored.length >= 2 &&
+      scored.filter((w) => w[side]!.reason === "bench").length >
+        scored.length * 0.75;
+    const inBenchRole = benchRole("into"),
+      outBenchRole = benchRole("out");
+    const outPointsApproximated = weeks.some(
+      (w) =>
+        w.status === "partial" ||
+        w.status === "slots" ||
+        w.status === "unavailable",
     );
     const inAvgOwnershipPct = avgOwnershipPctInWindow(
       rankStats,
@@ -885,34 +727,18 @@ export const getManagerTransfers = async (
       windowEnd,
       allFhGws,
     );
-    // Bench-role and approximation flags follow directly from the
-    // effective-rate decision above:
-    //   effective = 0          → bench (armchair badge)
-    //   effective in (0, 1)    → linear-scaled (~ prefix + tooltip)
-    //   effective = 1          → starter (no indicator)
-    const outBenchRole = effectiveRate === 0;
-    const outPointsApproximated = effectiveRate > 0 && effectiveRate < 1;
-    let inWindowGws = 0;
-    let inStartedGws = 0;
-    for (let g = t.gw; g <= windowEnd; g += 1) {
-      if (allFhGws.has(g)) continue;
-      inWindowGws += 1;
-      const mult = multipliers.get(g)?.get(t.in_element) ?? 0;
-      if (mult > 0) inStartedGws += 1;
-    }
-    const inBenchRole =
-      inWindowGws >= 2 && inStartedGws / inWindowGws < BENCH_ROLE_THRESHOLD;
     const netPoints = inPts - outPts;
     const inTransferRankImpact = rankImpactForPoints(rankContext, inPts);
     const outTransferRankImpact = rankImpactForPoints(rankContext, -outPts);
     const pairRankImpact = rankImpactForPoints(rankContext, netPoints);
     const pair: TransferImpactPair = {
+      weeks,
       player_in: toPlayer(
         t.in_element,
         meta.get(t.in_element),
         inPts,
         inBenchRole,
-        false, // IN side is factual — sum of actually-played GWs — never an approximation
+        weeks.some((w) => w.status === "unavailable"),
         inTransferRankImpact,
         inAvgOwnershipPct,
       ),

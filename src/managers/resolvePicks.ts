@@ -1,4 +1,5 @@
 import { validSquad } from "../analytics/model.js";
+import { automaticSubsSchema } from "./sourceValidation.js";
 import { currentBenchmarks } from "../analytics/store.js";
 import { projectLineup } from "../analytics/matchdayScoring.js";
 import { ZodError } from "zod";
@@ -35,6 +36,7 @@ export type PickRow = {
 };
 
 export type ResolvedPicks = {
+  substitutions?: Map<number, { element_in: number; element_out: number }[]>;
   picks: PickRow[];
   // True if at least one GW in the requested range failed to resolve
   // (FPL fetch error / 404 etc.). Callers surface this as a "best-effort"
@@ -88,14 +90,25 @@ const resolvePicksImpl = async (
   });
   const markers = season
     ? await prisma.$queryRaw<
-        Array<{ kind: string; finalized: boolean; fetched_at: Date }>
-      >`SELECT kind,finalized,fetched_at FROM analytics_manager_sources WHERE season=${season.value} AND entry_id=${entryId} AND kind LIKE 'picks:%'`
+        Array<{
+          kind: string;
+          finalized: boolean;
+          fetched_at: Date;
+          payload: unknown;
+        }>
+      >`SELECT kind,finalized,fetched_at,payload FROM analytics_manager_sources WHERE season=${season.value} AND entry_id=${entryId} AND kind LIKE 'picks:%'`
     : [];
+  const substitutions = new Map<
+    number,
+    { element_in: number; element_out: number }[]
+  >();
+  const legacy = new Set<number>();
   const cachedGws = new Set(
     finishedGws.filter((gw) => {
       const marker = markers.find((m) => m.kind === `picks:${gw}`);
       const rows = persisted.filter((p) => p.gw === gw);
-      return (
+      const subs = automaticSubsSchema.safeParse(marker?.payload);
+      const usable =
         marker &&
         (finalized.get(gw)
           ? marker.finalized
@@ -108,8 +121,10 @@ const resolvePicksImpl = async (
             captain: p.is_captain,
             vice: p.is_vice,
           })),
-        )
-      );
+        );
+      if (usable && !subs.success) legacy.add(gw);
+      if (usable && subs.success) substitutions.set(gw, subs.data);
+      return usable && subs.success;
     }),
   );
   const missingGws = finishedGws.filter((g) => !cachedGws.has(g));
@@ -123,7 +138,7 @@ const resolvePicksImpl = async (
       batch.map(async (gw) => {
         try {
           const payload = await fetchEntryEventPicks(entryId, gw);
-          return { gw, picks: payload.picks ?? [] };
+          return { gw, picks: payload.picks, subs: payload.automatic_subs };
         } catch (error) {
           console.error(
             JSON.stringify({
@@ -133,16 +148,18 @@ const resolvePicksImpl = async (
             }),
           );
           if (error instanceof ZodError) throw error;
-          return null;
+          if (legacy.has(gw)) cachedGws.add(gw);
+          return { gw, picks: null };
         }
       }),
     );
     for (const r of results) {
-      if (!r) {
-        incomplete = true;
+      if (!r.picks) {
+        if (!legacy.has(r.gw)) incomplete = true;
         continue;
       }
-      await persistPickElements(entryId, r.gw, r.picks);
+      if (r.subs) substitutions.set(r.gw, r.subs);
+      await persistPickElements(entryId, r.gw, r.picks, r.subs);
       for (const p of r.picks) {
         fetched.push({
           entry_id: entryId,
@@ -161,6 +178,7 @@ const resolvePicksImpl = async (
 
   return {
     picks: [...persisted.filter((p) => cachedGws.has(p.gw)), ...fetched],
+    substitutions,
     incomplete,
   };
 };

@@ -18,6 +18,11 @@ import { matchdayPlayers } from "../analytics/matchdayPlayers.js";
 
 // (player_id, round) → sum of total_points across that round's fixtures.
 export type PointsByRound = Map<string, number>;
+export type Appearance = {
+  minutes: number;
+  can_auto_sub_in: boolean;
+  can_auto_sub_out: boolean;
+};
 
 const roundKey = (playerId: number, round: number): string =>
   `${playerId}:${round}`;
@@ -29,13 +34,21 @@ export const fetchHistoryPointsByRound = async (
   playerIds: ReadonlyArray<number>,
   minGw: number,
   endGw: number,
+  appearances?: Map<string, Appearance>,
 ): Promise<PointsByRound> => {
   if (playerIds.length === 0 || minGw > endGw) return new Map();
   const rows = await prisma.$queryRawUnsafe<
-    Array<{ footballer_id: number; round: number; total_points: number }>
+    Array<{
+      footballer_id: number;
+      round: number;
+      total_points: number;
+      minutes: number;
+      yellow_cards: number;
+      red_cards: number;
+    }>
   >(
     `
-    SELECT footballer_id, round, total_points
+    SELECT footballer_id, round, total_points, minutes, yellow_cards, red_cards
     FROM history
     WHERE footballer_id = ANY($1::int[])
       AND round BETWEEN $2 AND $3
@@ -49,9 +62,28 @@ export const fetchHistoryPointsByRound = async (
   for (const r of rows) {
     const k = roundKey(r.footballer_id, r.round);
     perRound.set(k, (perRound.get(k) ?? 0) + r.total_points);
+    if (appearances) {
+      const previous = appearances.get(k);
+      const played =
+        !!previous?.can_auto_sub_in ||
+        r.minutes > 0 ||
+        r.yellow_cards > 0 ||
+        r.red_cards > 0;
+      appearances.set(k, {
+        minutes: (previous?.minutes ?? 0) + r.minutes,
+        can_auto_sub_in: played,
+        can_auto_sub_out: !played,
+      });
+    }
   }
-  for (const player of matchdayPlayers(minGw, endGw, playerIds))
+  for (const player of matchdayPlayers(minGw, endGw, playerIds)) {
     perRound.set(roundKey(player.element, player.gw), player.total_points);
+    appearances?.set(roundKey(player.element, player.gw), {
+      minutes: player.minutes,
+      can_auto_sub_in: player.can_auto_sub_in ?? player.minutes > 0,
+      can_auto_sub_out: player.can_auto_sub_out ?? false,
+    });
+  }
   return perRound;
 };
 

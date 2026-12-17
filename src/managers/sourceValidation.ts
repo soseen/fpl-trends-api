@@ -61,7 +61,11 @@ export const pickSchema = z.object({
   is_captain: z.boolean(),
   is_vice_captain: z.boolean(),
 });
+export const automaticSubsSchema = z
+  .array(z.object({ element_in: positive, element_out: positive }))
+  .max(4);
 export const picksSchema = z.object({
+  automatic_subs: automaticSubsSchema.optional(),
   active_chip: z
     .enum(["wildcard", "freehit", "bboost", "3xc", "manager"])
     .nullable(),

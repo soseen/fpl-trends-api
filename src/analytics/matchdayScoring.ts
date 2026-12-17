@@ -1,6 +1,12 @@
 import type { MatchdayPlayer, SquadPick } from "./model.js";
 
-type LivePlayers = ReadonlyMap<number, MatchdayPlayer>;
+type LivePlayers = ReadonlyMap<
+  number,
+  Pick<
+    MatchdayPlayer,
+    "minutes" | "element_type" | "can_auto_sub_in" | "can_auto_sub_out"
+  >
+>;
 
 // FPL reports whether a player's fixtures are settled enough to substitute
 // them. An unplayed fixture must leave the starter and captain in place.
@@ -8,6 +14,7 @@ export const projectLineup = (
   picks: readonly SquadPick[],
   players: LivePlayers,
   chip: string | null,
+  onSubstitution?: (out: number, into: number) => void,
 ): SquadPick[] => {
   const type = (pick: SquadPick) => players.get(pick.element)?.element_type;
   const ordered = [...picks].sort((a, b) => a.position - b.position);
@@ -54,6 +61,7 @@ export const projectLineup = (
       counts.set(incoming, (counts.get(incoming) ?? 0) + 1);
       playing.delete(outgoing.element);
       playing.add(bench.element);
+      onSubstitution?.(outgoing.element, bench.element);
     }
   }
 

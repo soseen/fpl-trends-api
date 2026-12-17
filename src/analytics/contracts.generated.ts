@@ -395,6 +395,87 @@ export const ManagerTransfersSchema = z.object({
       gw: z.number().finite(),
       pairs: z.array(
         z.object({
+          weeks: z.array(
+            z.object({
+              gw: z.number().finite(),
+              status: z.union([
+                z.literal("unavailable"),
+                z.literal("onside"),
+                z.literal("partial"),
+                z.literal("slots"),
+                z.literal("freehit"),
+              ]),
+              out: z.union([
+                z.null(),
+                z.object({
+                  player: z.object({
+                    id: z.number().finite(),
+                    name: z.string(),
+                    code: z.number().finite(),
+                    team_code: z.number().finite(),
+                    points: z.number().finite(),
+                    multiplier: z.number().finite(),
+                    bonus_only: z.boolean(),
+                  }),
+                  reason: z.union([
+                    z.literal("bench"),
+                    z.literal("absent"),
+                    z.literal("auto"),
+                    z.literal("lineup"),
+                    z.literal("started"),
+                  ]),
+                  extra: z.array(
+                    z.object({
+                      id: z.number().finite(),
+                      name: z.string(),
+                      code: z.number().finite(),
+                      team_code: z.number().finite(),
+                      points: z.number().finite(),
+                      multiplier: z.number().finite(),
+                      bonus_only: z.boolean(),
+                    }),
+                  ),
+                  total: z.number().finite(),
+                  credited_to: z.union([z.null(), z.string()]),
+                }),
+              ]),
+              into: z.union([
+                z.null(),
+                z.object({
+                  player: z.object({
+                    id: z.number().finite(),
+                    name: z.string(),
+                    code: z.number().finite(),
+                    team_code: z.number().finite(),
+                    points: z.number().finite(),
+                    multiplier: z.number().finite(),
+                    bonus_only: z.boolean(),
+                  }),
+                  reason: z.union([
+                    z.literal("bench"),
+                    z.literal("absent"),
+                    z.literal("auto"),
+                    z.literal("lineup"),
+                    z.literal("started"),
+                  ]),
+                  extra: z.array(
+                    z.object({
+                      id: z.number().finite(),
+                      name: z.string(),
+                      code: z.number().finite(),
+                      team_code: z.number().finite(),
+                      points: z.number().finite(),
+                      multiplier: z.number().finite(),
+                      bonus_only: z.boolean(),
+                    }),
+                  ),
+                  total: z.number().finite(),
+                  credited_to: z.union([z.null(), z.string()]),
+                }),
+              ]),
+              net: z.union([z.null(), z.number().finite()]),
+            }),
+          ),
           player_in: z.object({
             player_id: z.number().finite(),
             web_name: z.string(),
@@ -464,8 +545,8 @@ export const ManagerTransfersSchema = z.object({
       combined_rank_impact: z.union([z.null(), z.number().finite()]),
       chip: z.union([
         z.null(),
-        z.literal("wildcard"),
         z.literal("freehit"),
+        z.literal("wildcard"),
         z.literal("bboost"),
         z.literal("3xc"),
         z.literal("manager"),

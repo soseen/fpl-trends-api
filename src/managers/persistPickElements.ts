@@ -12,6 +12,7 @@ export const persistPickElements = async (
   entryId: number,
   gw: number,
   picks: ReadonlyArray<PersistablePick>,
+  automaticSubs?: readonly { element_in: number; element_out: number }[],
 ): Promise<void> => {
   if (
     !validSquad(
@@ -54,6 +55,6 @@ export const persistPickElements = async (
       }),
     ]);
     if (season)
-      await tx.$executeRaw`INSERT INTO analytics_manager_sources(season,entry_id,kind,payload,finalized) VALUES (${season.value},${entryId},${`picks:${gw}`},'null'::jsonb,${event?.data_checked ?? false}) ON CONFLICT(season,entry_id,kind) DO UPDATE SET payload=excluded.payload,finalized=excluded.finalized,fetched_at=now()`;
+      await tx.$executeRaw`INSERT INTO analytics_manager_sources(season,entry_id,kind,payload,finalized) VALUES (${season.value},${entryId},${`picks:${gw}`},${JSON.stringify(automaticSubs ?? null)}::jsonb,${event?.data_checked ?? false}) ON CONFLICT(season,entry_id,kind) DO UPDATE SET payload=excluded.payload,finalized=excluded.finalized,fetched_at=now()`;
   });
 };
